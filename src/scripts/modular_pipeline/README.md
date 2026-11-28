@@ -45,6 +45,28 @@ With `--seconds` alone, tracking uses a prefix starting at frame zero, and the t
 
 Use measured camera offsets for footage with missing or extra crossings. Offsets are source frames relative to the back-left camera, in video argument order. In this mode, matching uses the full track files and `--start-seconds` / `--seconds` select the output clip. Each camera crossing belongs to at most one matched bottle. Missing views and ambiguous matches are recorded as incomplete. Unresolved observations cannot be counted as distinct physical bottles. Without offsets, inspection requires equal camera counts and consistent timing.
 
+## DINO visual classifier
+
+DINO compares each matched bottle with reference bottles that the lecturer marked visually OK. It reports visual `OK` or `NOK` and the number of rejection votes out of 20. A majority of at least 11 votes flags the bottle for review.
+
+Place the fitted reference bundle, the `dinov2_vits14_pretrain.pth` backbone and the local DINOv2 source checkout at revision `7764ea0f912e53c92e82eb78a2a1631e92725fc8` on the machine. [Source checkout](https://github.com/facebookresearch/dinov2/tree/7764ea0f912e53c92e82eb78a2a1631e92725fc8) · [Encoder weights](https://dl.fbaipublicfiles.com/dinov2/dinov2_vits14/dinov2_vits14_pretrain.pth)
+
+If you already have the fitted bundle, go straight to the video command. To build one, prepare a CSV with columns `bottle_id,visual_label,front,back_left,back_right`. Use one row per physical bottle, at least 63 distinct development bottles with `visual_label=OK`, and three tight camera crop paths per row. Relative paths are resolved from the CSV directory.
+
+```powershell
+python -m src.scripts.modular_pipeline.fit_dino_reference --manifest data/reviewed_ok.csv --weights data/models/dinov2_vits14_pretrain.pth --source-dir data/models/dinov2 --output data/models/dino-reference.npz --device cpu
+```
+
+For a video run, set `$rightOffset` and `$frontOffset` to the measured frame offsets from the back-left camera for that recording. Here `--weights` selects the bottle detector and `--dino-weights` selects the visual encoder.
+
+```powershell
+python -m src.scripts.modular_pipeline.orchestrator --weights data/models/detector.pt --videos back_left.mp4 back_right.mp4 front.mp4 --camera-offsets 0 $rightOffset $frontOffset --dino-reference data/models/dino-reference.npz --dino-weights data/models/dinov2_vits14_pretrain.pth --dino-source data/models/dinov2 --device cpu --output src/runs/dino --no-display
+```
+
+From a standalone copy of this folder, run `python fit_dino_reference.py` or `python orchestrator.py` with the same flags. Add `--ocr --inspection-year YYYY` to evaluate station clearance for the recording year. With OCR disabled, a visual OK alone leaves the station action empty.
+
+Per-bottle `inspection_seconds` starts after matching, just before the runner seeks and decodes the three crop frames. It includes crop extraction, the warmed classifier, optional OCR and the station decision. Model startup, tracking, waiting for cameras, rendering and physical actuation are outside this timer.
+
 ## Final decision
 
 The orchestrator combines evidence with this minimal policy:

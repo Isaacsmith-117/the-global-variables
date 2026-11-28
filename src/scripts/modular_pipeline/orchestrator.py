@@ -4,7 +4,9 @@ import argparse
 import json
 import sys
 from datetime import date
+from functools import partial
 from pathlib import Path
+from time import perf_counter
 
 import cv2
 import pandas as pd
@@ -14,6 +16,7 @@ try:
     from .m1_video_parser import VideoParser, match_crossings
     from .m3_ocr import BottleOCR, load_selection, plausible_value, select_fields
     from .m2_classifier import BottleClassifier
+    from .station_decision import station_decision
     from .pipeline_config import (
         DEFAULT_VIDEOS, DEVICE_CHOICES,
         PROJECT_ROOT, RUNS_DIR, VIDEO_CAMERAS,
@@ -26,6 +29,7 @@ except ImportError:
     from m1_video_parser import VideoParser, match_crossings
     from m3_ocr import BottleOCR, load_selection, plausible_value, select_fields
     from m2_classifier import BottleClassifier
+    from station_decision import station_decision
     from pipeline_config import (
         DEFAULT_VIDEOS, DEVICE_CHOICES,
         PROJECT_ROOT, RUNS_DIR, VIDEO_CAMERAS,
@@ -49,7 +53,7 @@ DEFAULT_VIDEOS = [
 
 
 def inspect_crossings(classifier, captures, tracks, events, offsets, start, end, ocr=None,
-                      *, passages=None, include_outside=False):
+                      *, passages=None, include_outside=False, finalize=None):
     """Inspect the same chronological crossing records that supply the overlay IDs."""
     if passages is None:
         passages = match_crossings(events, offsets)
@@ -73,6 +77,8 @@ def inspect_crossings(classifier, captures, tracks, events, offsets, start, end,
         result["crossing_in_clip"] = start <= result["ready_frame"] < end
         result["crossings"] = {VIDEO_CAMERAS[camera]: {"track_id": track, "frame": frame}
                                for camera, track, frame in observations}
+        if finalize is not None:
+            started = perf_counter()
         if passage.status == "missing_camera":
             result["error"] = "A crossing is missing in one or more cameras."
         elif passage.status == "ambiguous":
@@ -112,6 +118,9 @@ def inspect_crossings(classifier, captures, tracks, events, offsets, start, end,
                     result["ocr_fields"] = select_fields(result["ocr"], ocr.selection, boxes)
             else:
                 result["error"] = "Could not read three usable crops."
+        if finalize is not None:
+            result.update(finalize(result))
+            result["inspection_seconds"] = perf_counter() - started
         predictions[bottle_id] = result
     return predictions
 
@@ -166,9 +175,11 @@ def inspect_counts(predictions, frame, start):
     }
 
 
-def export_bottle_csv(output, predictions):
+def export_bottle_csv(output, predictions, *, dino=False):
     """Write one flattened row per bottle."""
     rows = []
+    station_columns = ["station_action", "inspection_complete", "inspection_year", "decision_source",
+                       "dino_nok_votes", "dino_total_votes", "inspection_seconds"]
     for bottle_id in sorted(predictions):
         prediction = predictions[bottle_id]
         final = prediction if "final_status" in prediction else make_final_decision(prediction)
@@ -187,12 +198,15 @@ def export_bottle_csv(output, predictions):
             "matching_status": prediction.get("matching_status"),
             "crossing_in_clip": prediction.get("crossing_in_clip"),
         })
-    frame = pd.DataFrame(rows)
-    if frame.empty:
-        frame = pd.DataFrame(columns=["bottle_id", "status", "visual_status", "visual_reasons",
-                                      "tare_kg", "tare_status", "approval_until_year",
-                                      "approval_status", "approval_valid", "ready_frame", "error",
-                                      "matching_status", "crossing_in_clip"])
+        if dino:
+            rows[-1].update({name: prediction.get(name) for name in station_columns})
+            rows[-1]["decision_messages"] = json.dumps(prediction["decision_messages"], ensure_ascii=False)
+    columns = ["bottle_id", "status", "visual_status", "visual_reasons", "tare_kg", "tare_status",
+               "approval_until_year", "approval_status", "approval_valid", "ready_frame", "error",
+               "matching_status", "crossing_in_clip"]
+    if dino:
+        columns.extend([*station_columns, "decision_messages"])
+    frame = pd.DataFrame(rows, columns=columns)
     csv_path = Path(output) / "bottles.csv"
     frame.to_csv(csv_path, index=False)
     return csv_path
@@ -206,16 +220,20 @@ def main(argv=None):
                         help="Three videos ordered back_left back_right front")
     parser.add_argument("--output", type=Path, default=RUNS_DIR / "modular_pipeline")
     parser.add_argument("--classifier", type=Path)
+    parser.add_argument("--dino-reference", type=Path, help="Local frozen three-camera DINO reference bundle.")
+    parser.add_argument("--dino-weights", type=Path, help="Local DINOv2 ViT-S/14 encoder weights.")
+    parser.add_argument("--dino-source", type=Path, help="Local pinned DINOv2 source directory.")
+    parser.add_argument("--camera-offsets", type=int, nargs=3, metavar=("BACK_LEFT", "BACK_RIGHT", "FRONT"),
+                        help="Calibrated crossing offsets in frames relative to back_left (zero).")
+    parser.add_argument("--inspection-year", type=int,
+                        help="Recording year for approval checks. DINO needs this year to authorize FILL.")
     parser.add_argument("--binary-classifier", type=Path)
     parser.add_argument("--binary-aggregation", choices=("max", "mean"))
     parser.add_argument("--nok-threshold", type=float)
-    parser.add_argument("--inspection-year", type=int, help="Year of inspection for checking recorded approvals (default: current year).")
     parser.add_argument("--ocr", action="store_true")
     parser.add_argument("--ocr-fields", type=Path)
     parser.add_argument("--ocr-selection-config", type=Path)
     parser.add_argument("--demo-dirt", action="store_true")
-    parser.add_argument("--camera-offsets", type=int, nargs=3, metavar=("BACK_LEFT", "BACK_RIGHT", "FRONT"),
-                        help="Measured crossing delays in frames for this recording, relative to back_left (0).")
     parser.add_argument("--tracks-dir", type=Path)
     parser.add_argument("--device", choices=DEVICE_CHOICES, default="auto")
     parser.add_argument("--start-seconds", type=float, default=0)
@@ -223,10 +241,23 @@ def main(argv=None):
     parser.add_argument("--retrack", action="store_true")
     parser.add_argument("--no-display", action="store_true")
     args = parser.parse_args(argv)
-    if args.inspection_year is not None and not 1000 <= args.inspection_year <= 9999:
-        parser.error("--inspection-year must be a four-digit year.")
-    if args.camera_offsets and args.camera_offsets[0] != 0:
+
+    dino_paths = (args.dino_reference, args.dino_weights, args.dino_source)
+    dino = all(dino_paths)
+    if any(dino_paths) and not dino:
+        parser.error("Provide --dino-reference, --dino-weights and --dino-source together.")
+    if dino and (args.classifier or args.binary_classifier or args.demo_dirt):
+        parser.error("Select either the DINO or checkpoint-based visual classifier.")
+    if dino and args.camera_offsets is None:
+        parser.error("DINO requires --camera-offsets BACK_LEFT BACK_RIGHT FRONT with BACK_LEFT equal to 0.")
+    if args.camera_offsets is not None and args.camera_offsets[0] != 0:
         parser.error("The first --camera-offsets value must be zero (back_left is the reference).")
+    if args.inspection_year is not None and not 1000 <= args.inspection_year <= 9999:
+        parser.error("--inspection-year requires a four-digit year.")
+    if dino and not args.dino_source.is_dir():
+        parser.error(f"DINO source directory missing: {args.dino_source}")
+    if dino and (args.start_seconds < 0 or (args.seconds is not None and args.seconds <= 0)):
+        parser.error("Start must be nonnegative and clip duration must be positive.")
 
     if (args.binary_aggregation is not None or args.nok_threshold is not None) and not args.binary_classifier:
         parser.error("--binary-aggregation and --nok-threshold require --binary-classifier.")
@@ -245,25 +276,33 @@ def main(argv=None):
     except (OSError, ValueError) as error:
         raise SystemExit(str(error)) from error
 
-    optional = [path for path in (args.classifier, args.binary_classifier, args.ocr_fields) if path]
+    optional = [path for path in (args.classifier, args.binary_classifier, args.ocr_fields,
+                                  args.dino_reference, args.dino_weights) if path]
     for path in [args.weights, *args.videos, *optional]:
         if not path.is_file():
             raise SystemExit(f"File missing: {path}")
 
     args.output.mkdir(parents=True, exist_ok=True)
-    if (args.output / "output.mp4").exists() or (args.output / "predictions.json").exists():
+    if any((args.output / name).exists() for name in ("output.mp4", "predictions.json", "bottles.csv")):
         raise SystemExit("Output already exists; choose a new --output folder.")
 
     parser_stage = VideoParser()
-    # A bounded track cache starts at source frame zero. Later output windows
-    # need the full tracks so their crossings and camera offsets remain available.
     prefix_seconds = args.seconds if args.start_seconds == 0 and args.camera_offsets is None else None
-    prepared = parser_stage.prepare(args.weights, args.videos, args.output,
-                                    args.tracks_dir, args.retrack, device,
-                                    max_seconds=prefix_seconds,
+    prepared = parser_stage.prepare(args.weights, args.videos, args.output, args.tracks_dir, args.retrack,
+                                    device, max_seconds=prefix_seconds,
                                     camera_offsets=args.camera_offsets)
     predictor = None
     ocr = None
+
+    if dino:
+        if __package__:
+            from .dino_classifier import DinoBottleClassifier
+        else:
+            from dino_classifier import DinoBottleClassifier
+        if device == "cpu":
+            torch.set_num_threads(2)
+        predictor = DinoBottleClassifier(args.dino_reference, args.dino_weights, args.dino_source, device=device)
+        predictor.warmup()
 
     if args.classifier:
         predictor = BottleClassifier(
@@ -285,19 +324,25 @@ def main(argv=None):
     end = prepared["end"]
     if args.seconds is not None:
         end = min(end, start + round(args.seconds * prepared["fps"]))
+    if dino and start >= end:
+        raise SystemExit("Requested clip has no synchronized frames.")
 
     args._predictor = predictor
     predictions = {}
-    if args.classifier or args.ocr:
+    if predictor is not None or args.ocr:
         print("Inspecting matched bottle triplets...", flush=True)
+        finalize = partial(station_decision, ocr_enabled=args.ocr, inspection_year=args.inspection_year) if dino else None
+        started = perf_counter()
         predictions = inspect_crossings(predictor, prepared["captures"], prepared["tracks"],
                                         prepared["events"], prepared["offsets"], start, end, ocr,
-                                        passages=prepared["passages"],
-                                        include_outside=(args.start_seconds == 0 and args.seconds is None))
+                                        passages=prepared["passages"], finalize=finalize,
+                                        include_outside=args.start_seconds == 0 and args.seconds is None)
+        inspection_elapsed = perf_counter() - started
         print(f"Prepared {len(predictions)} bottle results.", flush=True)
 
-    for bottle_id, prediction in predictions.items():
-        prediction.update(make_final_decision(prediction, args.inspection_year))
+    if not dino:
+        for prediction in predictions.values():
+            prediction.update(make_final_decision(prediction, args.inspection_year))
 
     output_video, _, final_end = parser_stage.render(args.videos, prepared, predictions,
                                                      args.output, args)
@@ -318,21 +363,25 @@ def main(argv=None):
         "reason_order": list(predictor.reason_order) if args.classifier else None,
         "project_policy": predictor.project_policy if args.classifier else None,
         "videos": [str(path) for path in args.videos], "camera_order": list(VIDEO_CAMERAS),
-        "offset_source": "provided" if args.camera_offsets is not None else "estimated",
         "offsets": prepared["offsets"], "start_frame": start, "end_frame": final_end,
         "requested_end_frame": end,
-        "fps": prepared["fps"], "inspection_year": args.inspection_year or date.today().year, "status_scope": "visual", "ocr_enabled": args.ocr,
+        "fps": prepared["fps"], "status_scope": "visual", "ocr_enabled": args.ocr,
         "ocr_fields": str(args.ocr_fields) if args.ocr_fields else None,
         "ocr_selection": selection,
-        "counts": inspect_counts(predictions, final_end - 1, start) if args.classifier else None,
+        "counts": inspect_counts(predictions, final_end - 1, start) if predictor is not None else None,
         "predictions": list(predictions.values()),
         "mode": "modular three-module pipeline",
     }
     summary["demo_dirt_requested"] = args.demo_dirt
+    if dino:
+        summary.update(decision_source="dino_nearest_mean", dino_reference=str(args.dino_reference),
+                       dino_weights=str(args.dino_weights), dino_source=str(args.dino_source),
+                       inspection_year=args.inspection_year, inspection_elapsed_seconds=inspection_elapsed,
+                       station_mode="visual_and_ocr" if args.ocr else "visual_only")
     (args.output / "predictions.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
-    csv_path = export_bottle_csv(args.output, predictions)
-    if args.classifier:
+    csv_path = export_bottle_csv(args.output, predictions, dino=dino)
+    if predictor is not None:
         print(f"Clip inspection counts: {summary['counts']}")
     else:
         print(f"Bottles crossed: {len(prepared['events'][0])}")

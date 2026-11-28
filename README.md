@@ -56,6 +56,8 @@ These are CylinDeRS detector scores. Conveyor tracking accuracy, ID stability,
 and counting reliability remain unverified. Only the selected models above are
 shared; quick runs, fine-tuned candidates, and other checkpoints stay local.
 
+The optional visual classifier uses frozen DINOv2 ViT-S/14 weights and a local reference of reviewed OK bottles. [DINO setup and fitting](src/scripts/modular_pipeline/README.md#dino-visual-classifier)
+
 ## Setup
 
 Use Python 3.13. From the project root:
