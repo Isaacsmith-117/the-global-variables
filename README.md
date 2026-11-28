@@ -58,6 +58,8 @@ shared; quick runs, fine-tuned candidates, and other checkpoints stay local.
 
 The optional visual classifier uses frozen DINOv2 ViT-S/14 weights and a local reference of reviewed OK bottles. [DINO setup and fitting](src/scripts/modular_pipeline/README.md#dino-visual-classifier)
 
+The modular runner can read tare and approval year with a small PP-OCRv6 model. Add `--fast-ocr data/models/fast-ocr` to a video command. [Fast OCR setup](src/scripts/modular_pipeline/README.md#fast-ocr)
+
 ## Setup
 
 Use Python 3.13. From the project root:
