@@ -1,0 +1,62 @@
+import csv
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import cv2
+import numpy as np
+import pandas as pd
+
+from src.scripts.modular_pipeline import m1_video_parser, orchestrator
+
+
+class ModularClipTests(unittest.TestCase):
+    def test_nonzero_start_and_early_quit_keep_actual_counts_and_full_inspections(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            weights = root / "weights.pt"
+            weights.touch()
+            videos = []
+            for camera in m1_video_parser.VIDEO_CAMERAS:
+                video = root / f"{camera}.mp4"
+                video.touch()
+                videos.append(str(video))
+                rows = [(start + i, track, i * 4 - 6, 4, i * 4 + 6, 35, 0.9)
+                        for track, start in [(1, 20), (2, 62)] for i in range(40)]
+                pd.DataFrame(rows, columns=["frame", "track_id", "x1", "y1", "x2", "y2", "conf"]).to_csv(
+                    video.with_suffix(".csv"), index=False)
+            cap = Mock()
+            cap.get.side_effect = {cv2.CAP_PROP_FRAME_WIDTH: 160, cv2.CAP_PROP_FRAME_HEIGHT: 80,
+                                   cv2.CAP_PROP_FPS: 10, cv2.CAP_PROP_FRAME_COUNT: 104}.__getitem__
+            cap.read.return_value = True, np.zeros((80, 160, 3), dtype=np.uint8)
+            model = Mock(reason_order=(), enabled=(), reason_schema_version=2, project_policy="test")
+            model.predict.side_effect = lambda views, bottle_id: {"status": "OK", "reasons": []}
+            with (patch.object(cv2, "VideoCapture", return_value=cap), patch.object(cv2, "VideoWriter") as writer,
+                  patch.object(cv2, "imshow"), patch.object(cv2, "waitKey", return_value=ord("q")),
+                  patch.object(cv2, "destroyAllWindows"), patch.object(orchestrator, "BottleClassifier", return_value=model)):
+                orchestrator.main(["--videos", *videos, "--weights", str(weights), "--classifier", str(weights),
+                                   "--tracks-dir", str(root), "--output", str(root / "out"),
+                                   "--start-seconds", "4", "--seconds", "5", "--device", "cpu"])
+            writer.return_value.write.assert_called_once()
+            self.assertEqual(model.predict.call_count, 2)
+            result = json.loads((root / "out/predictions.json").read_text())
+            self.assertEqual((result["start_frame"], result["end_frame"], result["requested_end_frame"]), (40, 41, 90))
+            self.assertEqual(result["counts"], {"OK": 1, "NOK": 0, "INCOMPLETE": 0})
+            self.assertEqual([(p["ready_frame"], p["crossing_in_clip"]) for p in result["predictions"]],
+                             [(40, True), (82, False)])
+            with (root / "out/bottles.csv").open() as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual([(r["matching_status"], r["crossing_in_clip"]) for r in rows],
+                             [("matched", "True"), ("matched", "False")])
+
+    def test_empty_csv_preserves_matching_columns(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = orchestrator.export_bottle_csv(folder, {})
+            with path.open() as f:
+                self.assertEqual(csv.DictReader(f).fieldnames[-2:], ["matching_status", "crossing_in_clip"])
+
+
+if __name__ == "__main__":
+    unittest.main()

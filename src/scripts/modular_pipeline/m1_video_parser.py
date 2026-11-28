@@ -2,6 +2,7 @@
 
 import textwrap
 from pathlib import Path
+from typing import NamedTuple
 
 import cv2
 import numpy as np
@@ -90,6 +91,56 @@ def crossings(frame_tracks, width):
         if not crossed.empty:
             result.append((track_id, int(crossed.iloc[0])))
     return sorted(result, key=lambda item: item[1])
+
+
+class Passage(NamedTuple):
+    # Each observed crossing is (camera index, camera track ID, source frame).
+    observations: tuple[tuple[int, int, int], ...]
+    status: str
+
+
+def match_crossings(events, offsets):
+    """Group unique crossings using measured frame offsets, without relying on camera counts."""
+    if len(events) != len(VIDEO_CAMERAS) or len(offsets) != len(events) or offsets[0] != 0:
+        raise ValueError("Provide one frame offset per camera, relative to back_left (zero).")
+    timeline = sorted((frame - offsets[camera], camera, int(track), int(frame))
+                      for camera, crossings in enumerate(events) for track, frame in crossings)
+    # Conflicting chains of nearby events stay together, even when their endpoints
+    # do not match. Selecting only the nearest would invent identities in a tie.
+    components = []
+    for event in timeline:
+        if not components or event[0] - components[-1][-1][0] > MAX_CROSSING_SPREAD_FRAMES:
+            components.append([])
+        components[-1].append(event)
+    passages = []
+    for component in components:
+        observations = tuple(event[1:] for event in component)
+        cameras = {camera for camera, _, _ in observations}
+        spread = component[-1][0] - component[0][0]
+        if len(cameras) != len(observations) or spread > MAX_CROSSING_SPREAD_FRAMES:
+            # Distinct output IDs identify unresolved observations, not physical bottle counts.
+            passages.extend(Passage((observation,), "ambiguous") for observation in observations)
+        else:
+            status = "matched" if len(cameras) == len(VIDEO_CAMERAS) else "missing_camera"
+            passages.append(Passage(observations, status))
+    return passages
+
+
+def synchronize_crossings(events, camera_offsets=None):
+    """Prefer verified offsets. Estimate only when every camera's full ordered sequence agrees."""
+    if camera_offsets is not None:
+        offsets = list(camera_offsets)
+        return offsets, match_crossings(events, offsets)
+    guidance = "Provide verified --camera-offsets BACK_LEFT BACK_RIGHT FRONT for this recording."
+    if not all(events) or len({len(camera) for camera in events}) != 1:
+        raise ValueError(f"Camera crossing counts are empty or differ. {guidance}")
+    reference = events[0]
+    offsets = [int(np.round(np.median([frame - ref_frame for (_, frame), (_, ref_frame)
+                                      in zip(camera, reference)]))) for camera in events]
+    passages = match_crossings(events, offsets)
+    if len(passages) != len(reference) or any(passage.status != "matched" for passage in passages):
+        raise ValueError(f"Camera crossing times cannot be uniquely synchronized by order. {guidance}")
+    return offsets, passages
 
 
 def draw_tag(frame, lines, x, y, color):
@@ -234,7 +285,7 @@ class VideoParser:
     """Detect, synchronize and render three conveyor recordings."""
 
     def prepare(self, weights, videos, output, tracks_dir=None, retrack=False,
-                device="cpu", max_seconds=None):
+                device="cpu", max_seconds=None, *, camera_offsets=None):
         weights, videos = Path(weights), [Path(video) for video in videos]
         output = Path(output)
         for weight, video in [(weights, None), *[(None, video) for video in videos]]:
@@ -242,6 +293,13 @@ class VideoParser:
                 raise SystemExit("Trained weights missing: " + str(weight))
             if video is not None and not video.is_file():
                 raise SystemExit("Video file missing: " + str(video))
+
+        if len(videos) != len(VIDEO_CAMERAS) or any(
+            video.samefile(other) for index, video in enumerate(videos) for other in videos[:index]
+        ):
+            raise SystemExit("A distinct source video is required for each camera.")
+        if len({video.stem for video in videos}) != len(videos):
+            raise SystemExit("Each video must identify a distinct tracking CSV.")
 
         output.mkdir(parents=True, exist_ok=True)
         captures = [cv2.VideoCapture(str(video)) for video in videos]
@@ -269,23 +327,19 @@ class VideoParser:
                 tracks.append(track_to_csv(weights, video, csv_path, device, max_seconds))
 
         events = [crossings(frame_tracks, width) for frame_tracks, width in zip(tracks, widths)]
-        if any(not camera_events for camera_events in events):
-            raise SystemExit("No complete bottle crossings in one or more cameras.")
-
-        global_ids = [{track_id: bottle_id for bottle_id, (track_id, _) in enumerate(camera_events, start=1)}
-                      for camera_events in events]
+        try:
+            offsets, passages = synchronize_crossings(events, camera_offsets)
+        except ValueError as error:
+            for capture in captures:
+                capture.release()
+            raise SystemExit(str(error)) from error
         crossed_at = [dict(camera_events) for camera_events in events]
-        if len({len(camera_events) for camera_events in events}) > 1:
-            print("Warning: the cameras counted a different number of bottles, so IDs can shift.")
-
-        offsets = []
-        common = min(len(camera_events) for camera_events in events)
-        for video, camera_events in zip(videos, events):
-            delays = [camera_events[index][1] - events[0][index][1] for index in range(common)]
-            offset = int(np.round(np.median(delays)))
-            unusual = sum(abs(delay - offset) > MAX_CROSSING_SPREAD_FRAMES for delay in delays)
-            offsets.append(offset)
-            print(f"{video.stem}: {len(camera_events)} bottles, delay {offset} frames, {unusual} unusual delays")
+        global_ids = [{} for _ in events]
+        for bottle_id, passage in enumerate(passages, start=1):
+            for camera, track, _ in passage.observations:
+                global_ids[camera][track] = bottle_id
+        for video, camera_events, offset in zip(videos, events, offsets):
+            print(f"{video.stem}: {len(camera_events)} crossings, delay {offset} frames")
 
         boxes = [{frame: group for frame, group in frame_tracks[frame_tracks.track_id.isin(ids)].groupby("frame")}
                  for frame_tracks, ids in zip(tracks, global_ids)]
@@ -295,6 +349,7 @@ class VideoParser:
         return {
             "captures": captures, "fps": fps, "widths": widths, "tracks": tracks,
             "events": events, "global_ids": global_ids, "crossed_at": crossed_at,
+            "passages": passages,
             "offsets": offsets, "boxes": boxes, "start": start, "end": end,
         }
 
@@ -432,4 +487,4 @@ class VideoParser:
             capture.release()
         if not args.no_display:
             cv2.destroyAllWindows()
-        return output_video, start, end
+        return output_video, start, synchronized_frame + 1

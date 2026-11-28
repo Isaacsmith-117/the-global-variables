@@ -7,6 +7,8 @@ Fine-tune YOLOv8 nano on CylinDeRS, evaluate the detector, and track cylinders
 in local video using ByteTrack. A separate WS5 classifier checks matched bottle
 crops for a visual OK/NOK decision and supporting rejection reasons.
 
+For the three-camera video runner, station decisions and per-bottle exports, see the [modular pipeline](src/scripts/modular_pipeline/README.md).
+
 ## Layout
 
 ```text

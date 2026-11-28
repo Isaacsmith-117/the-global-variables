@@ -11,11 +11,11 @@ import pandas as pd
 from PIL import Image
 
 try:
-    from .m1_video_parser import VideoParser
-    from .m3_ocr import BottleOCR, load_selection, select_fields
+    from .m1_video_parser import VideoParser, match_crossings
+    from .m3_ocr import BottleOCR, load_selection, plausible_value, select_fields
     from .m2_classifier import BottleClassifier
     from .pipeline_config import (
-        DEFAULT_VIDEOS, DEVICE_CHOICES, MAX_CROSSING_SPREAD_FRAMES,
+        DEFAULT_VIDEOS, DEVICE_CHOICES,
         PROJECT_ROOT, RUNS_DIR, VIDEO_CAMERAS,
     )
 except ImportError:
@@ -23,11 +23,11 @@ except ImportError:
     local_dir = str(Path(__file__).resolve().parent)
     if local_dir not in sys.path:
         sys.path.insert(0, local_dir)
-    from m1_video_parser import VideoParser
-    from m3_ocr import BottleOCR, load_selection, select_fields
+    from m1_video_parser import VideoParser, match_crossings
+    from m3_ocr import BottleOCR, load_selection, plausible_value, select_fields
     from m2_classifier import BottleClassifier
     from pipeline_config import (
-        DEFAULT_VIDEOS, DEVICE_CHOICES, MAX_CROSSING_SPREAD_FRAMES,
+        DEFAULT_VIDEOS, DEVICE_CHOICES,
         PROJECT_ROOT, RUNS_DIR, VIDEO_CAMERAS,
     )
 
@@ -48,89 +48,90 @@ DEFAULT_VIDEOS = [
 ]
 
 
-def inspect_crossings(classifier, captures, tracks, events, offsets, start, end, ocr=None):
-    """Build one full-resolution three-view crop triplet and inspect it once."""
-    if len({len(camera_events) for camera_events in events}) != 1:
-        raise ValueError("Camera counts differ; check bottle matching before inspection.")
+def inspect_crossings(classifier, captures, tracks, events, offsets, start, end, ocr=None,
+                      *, passages=None, include_outside=False):
+    """Inspect the same chronological crossing records that supply the overlay IDs."""
+    if passages is None:
+        passages = match_crossings(events, offsets)
     by_track = [dict(tuple(frame_tracks.groupby("track_id"))) for frame_tracks in tracks]
     predictions = {}
+    for bottle_id, passage in enumerate(passages, start=1):
+        observations = sorted(passage.observations)
+        groups = [by_track[camera][track] for camera, track, _ in observations]
+        if not (include_outside and passage.status != "matched"):
+            if all(int(group.frame.max()) - offsets[camera] < start
+                   for group, (camera, _, _) in zip(groups, observations)):
+                continue
+            if all(int(group.frame.min()) - offsets[camera] >= end
+                   for group, (camera, _, _) in zip(groups, observations)):
+                continue
 
-    for index in range(len(events[0])):
-        groups = [camera_groups[events[camera_index][index][0]]
-                  for camera_index, camera_groups in enumerate(by_track)]
-        if max(int(group.frame.max()) - offset for group, offset in zip(groups, offsets)) < start:
-            continue
-        if min(int(group.frame.min()) - offset for group, offset in zip(groups, offsets)) >= end:
-            continue
-
-        bottle_id = index + 1
-        ready_frame = max(events[camera_index][index][1] - offsets[camera_index]
-                          for camera_index in range(3))
+        aligned = [frame - offsets[camera] for camera, _, frame in observations]
         result = {"bottle_id": bottle_id, "status": "INCOMPLETE", "reasons": [],
-                  "ready_frame": ready_frame}
-
-        aligned = [events[camera_index][index][1] - offsets[camera_index]
-                   for camera_index in range(3)]
-        if max(aligned) - min(aligned) > MAX_CROSSING_SPREAD_FRAMES:
-            predictions[bottle_id] = {**result, "error": "Camera crossing times do not match."}
-            continue
-
-        crops = {}
-        boxes = {}
-        for camera_index, (camera, capture, rows) in enumerate(zip(VIDEO_CAMERAS, captures, groups)):
-            frame_index = events[camera_index][index][1]
-            box_row = rows[rows.frame == frame_index]
-            if box_row.empty:
-                break
-            box_row = box_row.iloc[0]
-            capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-            readable, frame = capture.read()
-            if not readable:
-                break
-            height, width = frame.shape[:2]
-            x1, y1 = max(0, int(box_row.x1)), max(0, int(box_row.y1))
-            x2, y2 = min(width, int(box_row.x2)), min(height, int(box_row.y2))
-            if x2 <= x1 or y2 <= y1:
-                break
-            crops[camera] = Image.fromarray(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2RGB))
-            boxes[camera] = {"frame": frame_index, "track_id": int(box_row.track_id),
-                             "box": [x1, y1, x2, y2]}
-
-        if len(crops) == 3:
-            if classifier is not None:
-                result.update(classifier.predict(crops, bottle_id))
-            else:
-                result["status"] = "NOT_CHECKED"
-            result["crops"] = boxes
-            if ocr is not None:
-                result["ocr"] = {camera: ocr.read(image) for camera, image in crops.items()}
-                result["ocr_fields"] = select_fields(result["ocr"], ocr.selection, boxes)
+                  "ready_frame": max(aligned)}
+        result["matching_status"] = passage.status
+        result["crossing_in_clip"] = start <= result["ready_frame"] < end
+        result["crossings"] = {VIDEO_CAMERAS[camera]: {"track_id": track, "frame": frame}
+                               for camera, track, frame in observations}
+        if passage.status == "missing_camera":
+            result["error"] = "A crossing is missing in one or more cameras."
+        elif passage.status == "ambiguous":
+            result["error"] = "Camera correspondence is ambiguous; this track was kept separately."
         else:
-            result["error"] = "Could not read three usable crops."
-        predictions[bottle_id] = result
+            crops = {}
+            boxes = {}
+            for (camera_index, track, frame_index), group in zip(observations, groups):
+                camera = VIDEO_CAMERAS[camera_index]
+                capture = captures[camera_index]
+                rows = group[group.frame == frame_index]
+                if len(rows) != 1:
+                    break
+                row = rows.iloc[0]
+                seek_ok = capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+                if not seek_ok:
+                    break
+                readable, frame = capture.read()
+                if not readable:
+                    break
+                height, width = frame.shape[:2]
+                x1, y1 = max(0, int(row.x1)), max(0, int(row.y1))
+                x2, y2 = min(width, int(row.x2)), min(height, int(row.y2))
+                if x2 <= x1 or y2 <= y1:
+                    break
+                crops[camera] = Image.fromarray(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2RGB))
+                boxes[camera] = {"frame": frame_index, "track_id": int(track), "box": [x1, y1, x2, y2]}
 
+            if len(crops) == len(VIDEO_CAMERAS):
+                if classifier is not None:
+                    result.update(classifier.predict(crops, bottle_id))
+                else:
+                    result["status"] = "NOT_CHECKED"
+                result["crops"] = boxes
+                if ocr is not None:
+                    result["ocr"] = {camera: ocr.read(image) for camera, image in crops.items()}
+                    result["ocr_fields"] = select_fields(result["ocr"], ocr.selection, boxes)
+            else:
+                result["error"] = "Could not read three usable crops."
+        predictions[bottle_id] = result
     return predictions
 
 
-def _approval_year(value):
-    if value is None:
-        return None
-    try:
-        return int(str(value)[:4])
-    except (TypeError, ValueError):
-        return None
-
-
 def make_final_decision(prediction, current_year=None):
-    """Minimal final policy: visual defects or expired approval => NOK; uncertainty => INCOMPLETE."""
+    """Combine a visual decision with accepted, plausible OCR fields."""
     current_year = current_year or date.today().year
     visual_status = prediction.get("status", "INCOMPLETE")
-    ocr_fields = prediction.get("ocr_fields", {})
-    tare = ocr_fields.get("tare_kg", {})
-    approval = ocr_fields.get("approval_until_date", {})
+    fields = prediction.get("ocr_fields", {})
 
-    tare_value = tare.get("value") if tare.get("status") == "accepted" else None
-    approval_year = _approval_year(approval.get("value")) if approval.get("status") == "accepted" else None
+    def accepted(field):
+        reading = fields.get(field, {})
+        status, value = reading.get("status", "not_checked"), reading.get("value")
+        if status == "accepted" and not plausible_value(field, value):
+            status = "out_of_range"
+        return (value if status == "accepted" else None), status
+
+    tare_value, tare_status = accepted("tare_kg")
+    approval_value, approval_status = accepted("approval_until_date")
+    approval_year = int(str(approval_value)[:4]) if approval_value is not None else None
     approval_valid = approval_year >= current_year if approval_year is not None else None
 
     if visual_status == "NOK":
@@ -139,7 +140,7 @@ def make_final_decision(prediction, current_year=None):
         final_status = "INCOMPLETE"
     elif approval_valid is False:
         final_status = "NOK"
-    elif tare.get("status") != "accepted" or approval.get("status") != "accepted":
+    elif tare_status != "accepted" or approval_status != "accepted":
         final_status = "INCOMPLETE"
     elif visual_status == "OK" and tare_value is not None and approval_valid is True:
         final_status = "OK"
@@ -151,8 +152,8 @@ def make_final_decision(prediction, current_year=None):
         "tare_kg": tare_value,
         "approval_until_year": approval_year,
         "approval_valid": approval_valid,
-        "tare_status": tare.get("status", "not_checked"),
-        "approval_status": approval.get("status", "not_checked"),
+        "tare_status": tare_status,
+        "approval_status": approval_status,
     }
 
 
@@ -170,7 +171,7 @@ def export_bottle_csv(output, predictions):
     rows = []
     for bottle_id in sorted(predictions):
         prediction = predictions[bottle_id]
-        final = make_final_decision(prediction)
+        final = prediction if "final_status" in prediction else make_final_decision(prediction)
         rows.append({
             "bottle_id": bottle_id,
             "status": final["final_status"],
@@ -183,12 +184,15 @@ def export_bottle_csv(output, predictions):
             "approval_valid": final["approval_valid"],
             "ready_frame": prediction.get("ready_frame"),
             "error": prediction.get("error", ""),
+            "matching_status": prediction.get("matching_status"),
+            "crossing_in_clip": prediction.get("crossing_in_clip"),
         })
     frame = pd.DataFrame(rows)
     if frame.empty:
         frame = pd.DataFrame(columns=["bottle_id", "status", "visual_status", "visual_reasons",
                                       "tare_kg", "tare_status", "approval_until_year",
-                                      "approval_status", "approval_valid", "ready_frame", "error"])
+                                      "approval_status", "approval_valid", "ready_frame", "error",
+                                      "matching_status", "crossing_in_clip"])
     csv_path = Path(output) / "bottles.csv"
     frame.to_csv(csv_path, index=False)
     return csv_path
@@ -205,10 +209,13 @@ def main(argv=None):
     parser.add_argument("--binary-classifier", type=Path)
     parser.add_argument("--binary-aggregation", choices=("max", "mean"))
     parser.add_argument("--nok-threshold", type=float)
+    parser.add_argument("--inspection-year", type=int, help="Year of inspection for checking recorded approvals (default: current year).")
     parser.add_argument("--ocr", action="store_true")
     parser.add_argument("--ocr-fields", type=Path)
     parser.add_argument("--ocr-selection-config", type=Path)
     parser.add_argument("--demo-dirt", action="store_true")
+    parser.add_argument("--camera-offsets", type=int, nargs=3, metavar=("BACK_LEFT", "BACK_RIGHT", "FRONT"),
+                        help="Measured crossing delays in frames for this recording, relative to back_left (0).")
     parser.add_argument("--tracks-dir", type=Path)
     parser.add_argument("--device", choices=DEVICE_CHOICES, default="auto")
     parser.add_argument("--start-seconds", type=float, default=0)
@@ -216,6 +223,10 @@ def main(argv=None):
     parser.add_argument("--retrack", action="store_true")
     parser.add_argument("--no-display", action="store_true")
     args = parser.parse_args(argv)
+    if args.inspection_year is not None and not 1000 <= args.inspection_year <= 9999:
+        parser.error("--inspection-year must be a four-digit year.")
+    if args.camera_offsets and args.camera_offsets[0] != 0:
+        parser.error("The first --camera-offsets value must be zero (back_left is the reference).")
 
     if (args.binary_aggregation is not None or args.nok_threshold is not None) and not args.binary_classifier:
         parser.error("--binary-aggregation and --nok-threshold require --binary-classifier.")
@@ -244,9 +255,13 @@ def main(argv=None):
         raise SystemExit("Output already exists; choose a new --output folder.")
 
     parser_stage = VideoParser()
+    # A bounded track cache starts at source frame zero. Later output windows
+    # need the full tracks so their crossings and camera offsets remain available.
+    prefix_seconds = args.seconds if args.start_seconds == 0 and args.camera_offsets is None else None
     prepared = parser_stage.prepare(args.weights, args.videos, args.output,
                                     args.tracks_dir, args.retrack, device,
-                                    max_seconds=args.seconds)
+                                    max_seconds=prefix_seconds,
+                                    camera_offsets=args.camera_offsets)
     predictor = None
     ocr = None
 
@@ -276,14 +291,19 @@ def main(argv=None):
     if args.classifier or args.ocr:
         print("Inspecting matched bottle triplets...", flush=True)
         predictions = inspect_crossings(predictor, prepared["captures"], prepared["tracks"],
-                                        prepared["events"], prepared["offsets"], start, end, ocr)
+                                        prepared["events"], prepared["offsets"], start, end, ocr,
+                                        passages=prepared["passages"],
+                                        include_outside=(args.start_seconds == 0 and args.seconds is None))
         print(f"Prepared {len(predictions)} bottle results.", flush=True)
 
     for bottle_id, prediction in predictions.items():
-        prediction.update(make_final_decision(prediction))
+        prediction.update(make_final_decision(prediction, args.inspection_year))
 
     output_video, _, final_end = parser_stage.render(args.videos, prepared, predictions,
                                                      args.output, args)
+
+    for prediction in predictions.values():
+        prediction["crossing_in_clip"] = start <= prediction["ready_frame"] < final_end
 
     summary = {
         "checkpoint": str(args.classifier) if args.classifier else None,
@@ -298,8 +318,10 @@ def main(argv=None):
         "reason_order": list(predictor.reason_order) if args.classifier else None,
         "project_policy": predictor.project_policy if args.classifier else None,
         "videos": [str(path) for path in args.videos], "camera_order": list(VIDEO_CAMERAS),
+        "offset_source": "provided" if args.camera_offsets is not None else "estimated",
         "offsets": prepared["offsets"], "start_frame": start, "end_frame": final_end,
-        "fps": prepared["fps"], "status_scope": "visual", "ocr_enabled": args.ocr,
+        "requested_end_frame": end,
+        "fps": prepared["fps"], "inspection_year": args.inspection_year or date.today().year, "status_scope": "visual", "ocr_enabled": args.ocr,
         "ocr_fields": str(args.ocr_fields) if args.ocr_fields else None,
         "ocr_selection": selection,
         "counts": inspect_counts(predictions, final_end - 1, start) if args.classifier else None,

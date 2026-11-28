@@ -2,8 +2,6 @@
 
 import argparse
 import json
-import re
-from datetime import date
 from pathlib import Path
 
 import cv2
@@ -11,83 +9,19 @@ import numpy as np
 from PIL import Image, ImageOps
 
 try:
+    from .ocr_values import LIMITS, parse_candidates, parse_value, plausible_value, select_fields, unit_score
     from .pipeline_config import (
-        OCR_ENLARGE_BELOW, OCR_FIELDS, OCR_GREEN, OCR_MIN_DATE_YEAR,
+        OCR_ENLARGE_BELOW, OCR_FIELDS, OCR_GREEN,
         OCR_PAD, OCR_PROPOSAL_CONFIDENCE, OCR_SCALE, OCR_YELLOW,
     )
 except ImportError:
+    from ocr_values import LIMITS, parse_candidates, parse_value, plausible_value, select_fields, unit_score
     from pipeline_config import (
-        OCR_ENLARGE_BELOW, OCR_FIELDS, OCR_GREEN, OCR_MIN_DATE_YEAR,
+        OCR_ENLARGE_BELOW, OCR_FIELDS, OCR_GREEN,
         OCR_PAD, OCR_PROPOSAL_CONFIDENCE, OCR_SCALE, OCR_YELLOW,
     )
 
-NUMERIC = re.compile(r"[0-9]+(?:\s*[.,/-]\s*[0-9]+)*")
-NUMBER_EDGES = tuple(".,/+-")
-TARE_LABELS = {"t", "tw", "tara", "tarra", "tare"}
-WEIGHT_LABEL = re.compile(r"\b(?:tw|tara|tarra|tare|netto|net|butaan|propaan|butane|propane)\b", re.I)
-LIMITS = {"min_field_confidence", "min_ocr_confidence", "min_margin"}
 CONFIG_PATH = Path(__file__).with_name("ocr_selection.json")
-
-
-def parse_candidates(field, text):
-    candidates = []
-    previous_end = 0
-    for match in NUMERIC.finditer(text):
-        before, after = text[:match.start()], text[match.end():]
-        context = text[previous_end:match.start()]
-        previous_end = match.end()
-        if before.rstrip().endswith(NUMBER_EDGES) or after.lstrip().startswith(NUMBER_EDGES):
-            continue
-        raw = re.sub(r"\s+", "", match.group())
-        value = None
-        if field.endswith("_kg") and re.fullmatch(r"\d{1,2}(?:[.,]\d{1,2})?", raw):
-            attached_label = re.search(r"[a-z]+$", before, re.I)
-            if after[:1].isalpha() and not re.match(r"kg\b", after, re.I):
-                continue
-            labels = WEIGHT_LABEL.findall(context)
-            label = attached_label.group().lower() if attached_label else (labels[-1].lower() if labels else None)
-            if label and label not in TARE_LABELS:
-                continue
-            if re.match(r"\s*(?:l\b|lit(?:er|re))", after, re.I):
-                continue
-            if not label and re.match(r"\s*(?:kg\s+)?net(?:to)?\b", after, re.I):
-                continue
-            value = float(raw.replace(",", ".")) or None
-        elif field.endswith("_date"):
-            if before[-1:].isalnum() or after[:1].isalnum() or re.search(r"\bun\s*$", before, re.I):
-                continue
-            parts = re.split(r"[/.-]", raw)
-            try:
-                if len(parts) == 1 and re.fullmatch(r"(?:19|20)\d{2}", raw):
-                    value = raw
-                elif len(parts) == 2:
-                    year, month = parts if len(parts[0]) == 4 else parts[::-1]
-                    if len(year) in (2, 4) and 1 <= len(month) <= 2:
-                        year = int(year)
-                        if year < 100:
-                            year += 1900 if year >= 50 else 2000
-                        date(year, int(month), 1)
-                        if 1900 <= year <= 2099:
-                            value = f"{year}-{int(month):02d}"
-                elif re.fullmatch(r"(?:19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}", raw):
-                    value = date.fromisoformat(raw).isoformat()
-            except ValueError:
-                pass
-            if value is not None and int(value[:4]) < OCR_MIN_DATE_YEAR:
-                value = None
-        if value is not None:
-            candidates.append({"value": value, "start": match.start(), "end": match.end(),
-                               "value_text": match.group()})
-    return candidates
-
-
-def parse_value(field, text):
-    values = {candidate["value"] for candidate in parse_candidates(field, text)}
-    return next(iter(values)) if len(values) == 1 else None
-
-
-def unit_score(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1
 
 
 def load_selection(path=None):
@@ -104,67 +38,6 @@ def load_selection(path=None):
     if set(config["fields"]) != set(OCR_FIELDS):
         raise ValueError("Standalone OCR selection must contain tare_kg and approval_until_date.")
     return config
-
-
-def select_fields(views, config, provenance=None):
-    selected = {}
-    for field, limits in config["fields"].items():
-        configured = all(value is not None for value in limits.values())
-        groups = {}
-        for view_name, view in views.items():
-            for candidate in view["candidates"]:
-                if candidate["field"] != field or candidate["value"] is None:
-                    continue
-                field_score, text_score = candidate["field_confidence"], candidate["ocr_confidence"]
-                if any(score is not None and not unit_score(score) for score in (field_score, text_score)):
-                    raise ValueError("Candidate confidence must be finite and in [0, 1].")
-                scored = field_score is not None and text_score is not None
-                score = field_score ** config["alpha"] * text_score ** (1 - config["alpha"]) if scored else None
-                observation = {**candidate, "view": view_name, "score": score}
-                if provenance is not None:
-                    crop = provenance[view_name]
-                    observation.update(camera=view_name, frame=crop["frame"], track_id=crop["track_id"],
-                                       bottle_box=crop["box"])
-                groups.setdefault(candidate["value"], []).append(observation)
-        alternatives = []
-        for value, observations in groups.items():
-            agreed = len({observation.get("engine", "easyocr") for observation in observations}) > 1
-            for observation in observations:
-                observation["qualified"] = (configured and observation["score"] is not None
-                    and observation["field_confidence"] >= limits["min_field_confidence"]
-                    and (agreed or observation["ocr_confidence"] >= limits["min_ocr_confidence"]))
-            observations.sort(key=lambda observation: (
-                observation["qualified"], observation["score"] if observation["score"] is not None else -1
-            ), reverse=True)
-            best = observations[0]
-            alternatives.append({"value": value, "score": best["score"], "qualified": best["qualified"],
-                                 "agreed": agreed,
-                                 "support_views": sorted({observation["view"] for observation in observations}),
-                                 "observations": observations})
-        alternatives.sort(key=lambda candidate: (
-            candidate["qualified"], candidate["agreed"],
-            candidate["score"] if candidate["score"] is not None else -1
-        ), reverse=True)
-        eligible = [candidate for candidate in alternatives if candidate["qualified"]]
-        rivals = [candidate for candidate in eligible[1:] if candidate["agreed"] == eligible[0]["agreed"]] if eligible else []
-        margin = eligible[0]["score"] - rivals[0]["score"] if rivals else None
-        if not alternatives:
-            status = "missing"
-        elif not configured:
-            status = "unconfigured"
-        elif not any(candidate["score"] is not None for candidate in alternatives):
-            status = "unscored"
-        elif not eligible:
-            status = "low_confidence"
-        elif margin is not None and (margin <= 0 or margin < limits["min_margin"]):
-            status = "ambiguous"
-        else:
-            status = "accepted"
-        selected[field] = {"value": eligible[0]["value"] if status == "accepted" else None,
-                           "status": status, "margin": margin,
-                           "best": alternatives[0]["observations"][0] if alternatives else None,
-                           "alternatives": alternatives}
-    return selected
 
 
 def field_candidates(field, readings, indices, box, confidence, source):
