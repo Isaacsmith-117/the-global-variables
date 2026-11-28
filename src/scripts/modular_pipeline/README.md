@@ -43,7 +43,41 @@ With `--seconds` alone, tracking uses a prefix starting at frame zero, and the t
 --no-display
 ```
 
-Use measured camera offsets for footage with missing or extra crossings. Offsets are source frames relative to the back-left camera, in video argument order. In this mode, matching uses the full track files and `--start-seconds` / `--seconds` select the output clip. Each camera crossing belongs to at most one matched bottle. Missing views and ambiguous matches are recorded as incomplete. Unresolved observations cannot be counted as distinct physical bottles. Without offsets, inspection requires equal camera counts and consistent timing.
+Without `--camera-offsets`, the pipeline infers camera delays from the ordered crossing sequences. This requires all cameras to have the same number of crossings and the sequences to match unambiguously; otherwise it stops and asks for measured offsets. DINO uses this same inference path and does not require explicit offsets. If inference fails or is wrong, provide `--camera-offsets BACK_LEFT BACK_RIGHT FRONT`: these are source-frame offsets relative to back-left (which must be `0`), in video argument order. With explicit offsets, matching uses the full track files and `--start-seconds` / `--seconds` select the output clip. Each camera crossing belongs to at most one matched bottle. Missing views and ambiguous matches are recorded as incomplete; unresolved observations cannot be counted as distinct physical bottles.
+
+## OCR
+
+Enable OCR with `--ocr`. It runs on each of the three matched camera crops. The first reader is EasyOCR (`easyocr==1.7.2`): `Reader(["en"])` detects text regions and recognizes their text across the whole crop. Before reading, the crop is EXIF-corrected, converted to grayscale, contrast-enhanced with OpenCV CLAHE and enlarged 2× when its largest dimension is below 1000 pixels. The output retains text, confidence scores and crop-relative boxes.
+
+Without `--ocr-fields`, OCR only returns these general text readings. It does not know which text means tare or approval date, so it creates no selected tare/date fields; OCR alone cannot supply the field evidence needed for final clearance.
+
+With `--ocr-fields path/to/field-detector.pt`, the pipeline additionally loads a YOLO field detector through Ultralytics. Its trained class labels identify regions such as `tare_kg` and `approval_until_date`. Each detected region is padded and read by EasyOCR and by PARSeq, a pretrained text-recognition model loaded through docTR (`python-doctr==1.1.0`; its weights are downloaded on first use). Whole-crop EasyOCR readings whose centers fall inside a detected field are also considered, helping recover a value when region-level recognition misses it. This option needs the field-detector checkpoint; it is separate from both the bottle detector and visual-classifier models.
+
+The selection code parses only complete, unambiguous numeric spans. It checks tare values against 5–25 kg and approval dates against years 2000–2040, then combines OCR confidence, field-detection confidence, agreement between EasyOCR and PARSeq, and a configured margin between competing values. Scores are ranking heuristics, not probabilities. Selected fields can be `accepted`, `missing`, `out_of_range`, `unconfigured`, `unscored`, `low_confidence` or `ambiguous`; only accepted, plausible values qualify for the final decision. Configure the per-field thresholds with `--ocr-selection-config`; the bundled `ocr_selection.json` has null thresholds, so it must be replaced with configured values for candidates to be accepted.
+
+Install the OCR dependencies from `requirements-ocr.txt`. The field detector additionally requires Ultralytics, provided by the project’s main dependencies.
+
+## DINO visual classifier
+
+DINO compares each matched bottle with reference bottles that the lecturer marked visually OK. It reports visual `OK` or `NOK` and the number of rejection votes out of 20. A majority of at least 11 votes flags the bottle for review.
+
+Place the fitted reference bundle, the `dinov2_vits14_pretrain.pth` backbone and the local DINOv2 source checkout at revision `7764ea0f912e53c92e82eb78a2a1631e92725fc8` on the machine. [Source checkout](https://github.com/facebookresearch/dinov2/tree/7764ea0f912e53c92e82eb78a2a1631e92725fc8) · [Encoder weights](https://dl.fbaipublicfiles.com/dinov2/dinov2_vits14/dinov2_vits14_pretrain.pth)
+
+If you already have the fitted bundle, go straight to the video command. To build one, prepare a CSV with columns `bottle_id,visual_label,front,back_left,back_right`. Use one row per physical bottle, at least 63 distinct development bottles with `visual_label=OK`, and three tight camera crop paths per row. Relative paths are resolved from the CSV directory.
+
+```powershell
+python -m src.scripts.modular_pipeline.fit_dino_reference --manifest data/reviewed_ok.csv --weights data/models/dinov2_vits14_pretrain.pth --source-dir data/models/dinov2 --output data/models/dino-reference.npz --device cpu
+```
+
+For a video run, the pipeline infers offsets when the camera crossing sequences align unambiguously. Add `--camera-offsets 0 $rightOffset $frontOffset` if inference fails or produces incorrect matching. Here `--weights` selects the bottle detector and `--dino-weights` selects the visual encoder.
+
+```powershell
+python -m src.scripts.modular_pipeline.orchestrator --weights data/models/detector.pt --videos back_left.mp4 back_right.mp4 front.mp4 --dino-reference data/models/dino-reference.npz --dino-weights data/models/dinov2_vits14_pretrain.pth --dino-source data/models/dinov2 --device cpu --output src/runs/dino --no-display
+```
+
+From a standalone copy of this folder, run `python fit_dino_reference.py` or `python orchestrator.py` with the same flags. Add `--ocr --inspection-year YYYY` to evaluate station clearance for the recording year. With OCR disabled, a visual OK alone leaves the station action empty.
+
+Per-bottle `inspection_seconds` starts after matching, just before the runner seeks and decodes the three crop frames. It includes crop extraction, the warmed classifier, optional OCR and the station decision. Model startup, tracking, waiting for cameras, rendering and physical actuation are outside this timer.
 
 ## Final decision
 
