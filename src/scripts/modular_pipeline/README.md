@@ -33,6 +33,7 @@ With `--seconds` alone, tracking uses a prefix starting at frame zero, and the t
 --ocr
 --ocr-fields <field-detector.pt>
 --ocr-selection-config <config.json>
+--fast-ocr <model-folder>
 --tracks-dir <track-csv-folder>
 --retrack
 --start-seconds <seconds>
@@ -66,6 +67,28 @@ python -m src.scripts.modular_pipeline.orchestrator --weights data/models/detect
 From a standalone copy of this folder, run `python fit_dino_reference.py` or `python orchestrator.py` with the same flags. Add `--ocr --inspection-year YYYY` to evaluate station clearance for the recording year. With OCR disabled, a visual OK alone leaves the station action empty.
 
 Per-bottle `inspection_seconds` starts after matching, just before the runner seeks and decodes the three crop frames. It includes crop extraction, the warmed classifier, optional OCR and the station decision. Model startup, tracking, waiting for cameras, rendering and physical actuation are outside this timer.
+
+## Fast OCR
+
+Add `--fast-ocr data/models/fast-ocr` to the video command to read tare and approval year. It works with DINO, the checkpoint classifier, or OCR alone. For DINO station decisions, also pass `--inspection-year YYYY`. The existing `--ocr` flag selects EasyOCR and accepts the existing field and selection options.
+
+Install the runtime and point the flag at your prepared model folder.
+
+```sh
+python -m pip install -r requirements.txt -r requirements-ocr-fast.txt
+python -m src.scripts.modular_pipeline.orchestrator --videos back_left.mp4 back_right.mp4 front.mp4 --fast-ocr data/models/fast-ocr --output src/runs/fast-ocr --no-display
+```
+
+To build the folder once, use the team's November 19 YOLOv8n **OCR field detector** (`yolov8n-ocr-20261119-141939/weights/best.pt`) and the original small recognizer. The builder checks both input hashes. The resulting folder can be copied to the machine running the inspection. [Download the pinned PP-OCRv6 recognizer](https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx)
+
+```sh
+python -m pip install onnx==1.23.2
+python -m src.scripts.modular_pipeline.prepare_fast_ocr_models --field-weights path/to/ocr-field/weights/best.pt --recognizer path/to/PP-OCRv6_rec_small.onnx --output data/models/fast-ocr
+```
+
+The reader locates the two stamps in all three views and retries uncertain text with contrast and rotation. It combines camera readings independently for each field. ONNX Runtime selects Core ML on supported Macs and CPU elsewhere. `predictions.json` records the OCR backend, per-camera readings and field selections.
+
+Fast OCR shares a 2.85-second budget with frame retrieval and visual inspection, starting after camera matching. If the time runs out, it reports `timeout` for both fields and the DINO station sends the bottle for manual review. Models warm up before the first inspection. Time spent waiting for cameras, tracking and physical actuation is outside this budget.
 
 ## Final decision
 
