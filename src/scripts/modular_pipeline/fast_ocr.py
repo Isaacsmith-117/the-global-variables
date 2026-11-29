@@ -7,12 +7,8 @@ import unicodedata
 import cv2
 import numpy as np
 
-if __package__:
-    from .ocr_values import NUMERIC, parse_value, plausible_value
-    from .pipeline_config import CAMERA_INSPECTION_ORDER, OCR_FIELDS, OCR_PAD, TARE_TOLERANCE_KG
-else:
-    from ocr_values import NUMERIC, parse_value, plausible_value
-    from pipeline_config import CAMERA_INSPECTION_ORDER, OCR_FIELDS, OCR_PAD, TARE_TOLERANCE_KG
+from .m3_ocr import NUMERIC, parse_value, plausible_value
+from .pipeline_config import CAMERA_INSPECTION_ORDER, OCR_FIELDS, OCR_PAD, TARE_TOLERANCE_KG
 
 
 DECIMAL = re.compile(r"(?<![\d.,])([0-9]{1,2}[.,][0-9]{1,2})(?![\d.,])")

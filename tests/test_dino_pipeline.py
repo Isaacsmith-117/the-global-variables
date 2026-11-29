@@ -12,7 +12,6 @@ import numpy as np
 
 from src.scripts.modular_pipeline import orchestrator
 from src.scripts.modular_pipeline.m1_video_parser import bottle_table_row
-from src.scripts.modular_pipeline.station_decision import station_decision
 
 
 def selected(tare=10.7, approval="2025", visual="OK"):
@@ -24,18 +23,20 @@ def selected(tare=10.7, approval="2025", visual="OK"):
 
 class StationDecisionTests(unittest.TestCase):
     def test_fill_requires_usable_fields_and_known_inspection_year(self):
-        self.assertEqual(station_decision(selected(), True, 2025)["station_action"], "FILL")
+        decide = lambda p, year: orchestrator.make_final_decision(
+            p, year, ocr_enabled=True, station_mode=True)
+        self.assertEqual(decide(selected(), 2025)["station_action"], "FILL")
         for p, year in [(selected(4.9), 2025), (selected(approval="2041"), 2025),
                         (selected(approval="2025-13"), 2025), (selected(), None)]:
             with self.subTest(p=p, year=year):
-                result = station_decision(p, True, year)
+                result = decide(p, year)
                 self.assertEqual(result["station_action"], "PUSH")
                 self.assertFalse(result["inspection_complete"])
 
     def test_rejection_reports_all_known_causes_and_uncertainty(self):
         p = selected(approval="2024", visual="NOK")
         p["ocr_fields"]["tare_kg"] = {"status": "ambiguous", "value": None}
-        result = station_decision(p, True, 2025)
+        result = orchestrator.make_final_decision(p, 2025, ocr_enabled=True, station_mode=True)
         self.assertEqual(result["station_action"], "PUSH")
         self.assertFalse(result["inspection_complete"])
         self.assertFalse(result["approval_valid"])
@@ -47,21 +48,25 @@ class StationDecisionTests(unittest.TestCase):
         ])
 
     def test_expired_approval_can_be_a_complete_inspection(self):
-        result = station_decision(selected(approval="2024-10"), True, 2025)
+        result = orchestrator.make_final_decision(
+            selected(approval="2024-10"), 2025, ocr_enabled=True, station_mode=True)
         self.assertTrue(result["inspection_complete"])
         self.assertEqual(result["visual_status"], "OK")
         self.assertEqual(result["station_action"], "PUSH")
 
     def test_partial_triplet_stays_incomplete_and_keeps_matching_error(self):
-        result = station_decision({"status": "INCOMPLETE", "error": "Missing front crossing."}, True, 2025)
+        result = orchestrator.make_final_decision(
+            {"status": "INCOMPLETE", "error": "Missing front crossing."},
+            2025, ocr_enabled=True, station_mode=True)
         self.assertEqual(result["station_action"], "PUSH")
         self.assertEqual(result["final_status"], "INCOMPLETE")
         self.assertIn("Missing front crossing.", result["decision_messages"])
         self.assertEqual((result["tare_status"], result["approval_status"]), ("missing", "missing"))
 
     def test_visual_only_positive_is_actionable_but_ok_cannot_clear_station(self):
-        self.assertEqual(station_decision({"status": "NOK"}, False, None)["station_action"], "PUSH")
-        result = station_decision({"status": "OK"}, False, None)
+        self.assertEqual(orchestrator.make_final_decision(
+            {"status": "NOK"}, None, station_mode=True)["station_action"], "PUSH")
+        result = orchestrator.make_final_decision({"status": "OK"}, None, station_mode=True)
         self.assertEqual(result["visual_status"], "OK")
         self.assertIsNone(result["station_action"])
         self.assertFalse(result["inspection_complete"])
@@ -72,7 +77,7 @@ class DinoPipelineTests(unittest.TestCase):
         assets = ["--dino-reference", "reference.npz", "--dino-weights", "encoder.pth", "--dino-source", "."]
         for flags, message in (
             (assets[:2], "together"),
-            ([*assets, "--classifier", "legacy.pt"], "either the DINO or checkpoint-based"),
+            ([*assets, "--classifier", "legacy.pt"], "unrecognized arguments: --classifier"),
         ):
             with self.subTest(flags=flags):
                 with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as stop:
@@ -102,7 +107,7 @@ class DinoPipelineTests(unittest.TestCase):
             args = ["--weights", str(model), "--videos", *videos, "--tracks-dir", str(root),
                     "--dino-reference", str(model), "--dino-weights", str(model), "--dino-source", str(root),
                     "--device", "cpu", "--no-display"]
-            with patch("src.scripts.modular_pipeline.dino_classifier.DinoBottleClassifier") as factory:
+            with patch("src.scripts.modular_pipeline.orchestrator.DinoBottleClassifier") as factory:
                 classifier = factory.return_value
                 classifier.predict.return_value = {"bottle_id": 1, "status": "OK", "reasons": [],
                                                    "decision_source": "dino_nearest_mean",
@@ -115,7 +120,9 @@ class DinoPipelineTests(unittest.TestCase):
             self.assertEqual(summary["offsets"], [0, 0, 0])
             prediction, = summary["predictions"]
             with (target / "bottles.csv").open() as stream:
-                row, = csv.DictReader(stream)
+                reader = csv.DictReader(stream)
+                row, = reader
+            self.assertNotIn("visual_reasons", reader.fieldnames)
             self.assertEqual(bottle_table_row(prediction), ("-", "OK", "-", "-", "not_checked"))
             self.assertEqual(row["visual_status"], prediction["status"])
             self.assertEqual(row["station_action"], "")
@@ -135,7 +142,7 @@ class DinoPipelineTests(unittest.TestCase):
             observations = [{"field": name, "value": value, "field_confidence": 0.9,
                              "ocr_confidence": 0.9, "box": [1, 1, 5, 5], "source": "field_region"}
                             for name, value in (("tare_kg", 10.7), ("approval_until_date", "2025"))]
-            with (patch("src.scripts.modular_pipeline.dino_classifier.DinoBottleClassifier", return_value=classifier),
+            with (patch("src.scripts.modular_pipeline.orchestrator.DinoBottleClassifier", return_value=classifier),
                   patch.object(orchestrator, "BottleOCR") as reader):
                 reader.return_value.selection = config
                 reader.return_value.read.return_value = {"readings": [], "fields": {}, "candidates": observations}

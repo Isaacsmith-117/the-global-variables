@@ -31,12 +31,15 @@ class ModularClipTests(unittest.TestCase):
             cap.get.side_effect = {cv2.CAP_PROP_FRAME_WIDTH: 160, cv2.CAP_PROP_FRAME_HEIGHT: 80,
                                    cv2.CAP_PROP_FPS: 10, cv2.CAP_PROP_FRAME_COUNT: 104}.__getitem__
             cap.read.return_value = True, np.zeros((80, 160, 3), dtype=np.uint8)
-            model = Mock(reason_order=(), enabled=(), reason_schema_version=2, project_policy="test")
+            model = Mock()
             model.predict.side_effect = lambda views, bottle_id: {"status": "OK", "reasons": []}
             with (patch.object(cv2, "VideoCapture", return_value=cap), patch.object(cv2, "VideoWriter") as writer,
                   patch.object(cv2, "imshow"), patch.object(cv2, "waitKey", return_value=ord("q")),
-                  patch.object(cv2, "destroyAllWindows"), patch.object(orchestrator, "BottleClassifier", return_value=model)):
-                orchestrator.main(["--videos", *videos, "--weights", str(weights), "--classifier", str(weights),
+                  patch.object(cv2, "destroyAllWindows"),
+                  patch.object(orchestrator, "DinoBottleClassifier", return_value=model)):
+                orchestrator.main(["--videos", *videos, "--weights", str(weights),
+                                   "--dino-reference", str(weights), "--dino-weights", str(weights),
+                                   "--dino-source", str(root),
                                    "--tracks-dir", str(root), "--output", str(root / "out"),
                                    "--start-seconds", "4", "--seconds", "5", "--device", "cpu"])
             writer.return_value.write.assert_called_once()

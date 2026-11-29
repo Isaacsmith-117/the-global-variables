@@ -1,240 +1,197 @@
-"""Standalone visual classifier for the modular three-camera pipeline."""
+"""DINOv2 nearest-OK-reference visual classifier for three camera views."""
 
-import argparse
-import json
-import torch
+import hashlib
+import importlib
 from pathlib import Path
+import sys
 
+import numpy as np
 from PIL import Image, ImageOps
-from torch import nn
-from torchvision.models import MobileNet_V3_Small_Weights, mobilenet_v3_small
+import torch
 from torchvision.transforms.functional import normalize, pil_to_tensor
 
-try:
-    from .pipeline_config import (
-        CAMERA_INSPECTION_ORDER, CLASSIFIER_IMAGE_SIZE,
-        CLASSIFIER_NORMALIZE_MEAN, CLASSIFIER_NORMALIZE_STD,
-        DEMO_DIRT_THRESHOLD, LEGACY_REASONS, PROJECT_POLICY, REASONS,
-    )
-except ImportError:
-    from pipeline_config import (
-        CAMERA_INSPECTION_ORDER, CLASSIFIER_IMAGE_SIZE,
-        CLASSIFIER_NORMALIZE_MEAN, CLASSIFIER_NORMALIZE_STD,
-        DEMO_DIRT_THRESHOLD, LEGACY_REASONS, PROJECT_POLICY, REASONS,
-    )
+from .pipeline_config import (
+    CAMERA_INSPECTION_ORDER, CLASSIFIER_IMAGE_SIZE,
+    CLASSIFIER_NORMALIZE_MEAN, CLASSIFIER_NORMALIZE_STD,
+)
 
 CAMERAS = CAMERA_INSPECTION_ORDER
-IMAGE_SIZE = CLASSIFIER_IMAGE_SIZE
 
-
-def read_reason_schema(metadata, allow_legacy=False):
-    version = metadata.get("reason_schema_version")
-    raw_order = metadata.get("reason_order")
-    order = tuple(raw_order) if isinstance(raw_order, (list, tuple)) else ()
-    if (type(version) is int and version == 2
-            and order == REASONS and metadata.get("project_policy") == PROJECT_POLICY):
-        return 2, order, PROJECT_POLICY
-    if (allow_legacy and (version is None or type(version) is int and version == 1)
-            and order == LEGACY_REASONS and metadata.get("project_policy") is None):
-        return 1, order, None
-    raise ValueError("Expected schema 2 or an explicitly supported legacy schema 1 checkpoint.")
+SOURCE_REVISION = "7764ea0f912e53c92e82eb78a2a1631e92725fc8"
+SOURCE_SHA256 = "2c20f583de9311c2e4f0aac31cdd0c60b0d78fb98615ca5e3871a9dcbb9a62e1"
+WEIGHTS_SHA256 = "b938bf1bc15cd2ec0feacfe3a1bb553fe8ea9ca46a7e1d8d00217f29aef60cd9"
+DESCRIPTOR = "dinov2_vits14.cls.l2.rgb224_bilinear_black.imagenet.v1"
+REFERENCE_FORMAT = "gass.dino_nearest_mean.v1"
+FEATURE_FORMAT = "gass.dino_ok_triplets.v1"
+REPEATS, FOLDS = 20, 3
+BANK_SIZE, CALIBRATION_SIZE = 28, 14
 
 
 def preprocess(image):
     image = ImageOps.exif_transpose(image)
-    image = ImageOps.pad(image.convert("RGB"), (IMAGE_SIZE, IMAGE_SIZE),
+    image = ImageOps.pad(image.convert("RGB"), (CLASSIFIER_IMAGE_SIZE, CLASSIFIER_IMAGE_SIZE),
                          method=Image.Resampling.BILINEAR, color=(0, 0, 0))
     tensor = pil_to_tensor(image).float() / 255
     return normalize(tensor, CLASSIFIER_NORMALIZE_MEAN, CLASSIFIER_NORMALIZE_STD)
 
 
-def read_crop(path):
-    with Image.open(path) as image:
-        return preprocess(image)
+def _check_descriptor(features):
+    if features.dtype.kind != "f" or features.shape[-2:] != (len(CAMERAS), 384):
+        raise ValueError("Expected floating-point [front, back_left, back_right] × 384 descriptors.")
+    lengths = np.linalg.norm(features, axis=-1)
+    if not np.allclose(lengths, 1.0, rtol=0, atol=1e-5):
+        raise ValueError("DINO descriptors must be finite and L2-normalized.")
 
 
-class ReasonModel(nn.Module):
-    """Frozen MobileNet features with one linear reason head."""
-
-    def __init__(self, pretrained=False, reason_order=REASONS):
-        super().__init__()
-        self.reason_order = tuple(reason_order)
-        if self.reason_order not in (REASONS, LEGACY_REASONS):
-            raise ValueError("Unsupported reason order.")
-        weights = MobileNet_V3_Small_Weights.DEFAULT if pretrained else None
-        self.backbone = mobilenet_v3_small(weights=weights)
-        feature_count = self.backbone.classifier[0].in_features
-        self.backbone.classifier = nn.Identity()
-        self.backbone.requires_grad_(False)
-        self.head = nn.Linear(feature_count, len(self.reason_order))
-        self.train(False)
-
-    def train(self, mode=True):
-        super().train(mode)
-        self.backbone.eval()
-        return self
-
-    def forward(self, images):
-        with torch.no_grad():
-            features = self.backbone(images)
-        return self.head(features)
+def check_metadata(data, expected_format):
+    expected = {"format": expected_format, "descriptor": DESCRIPTOR, "weights_sha256": WEIGHTS_SHA256}
+    required = set(expected) | {"camera_order", "features", "group_ids", "visual_labels", "image_sha256"}
+    if expected_format == REFERENCE_FORMAT:
+        required.update(("bank_indices", "calibration_indices", "thresholds", "fitted_sha256"))
+    missing = required.difference(data.keys())
+    if missing:
+        raise ValueError(f"DINO archive is missing {', '.join(sorted(missing))}.")
+    if any(data[key].shape != () or data[key].item() != value for key, value in expected.items()):
+        raise ValueError("Incompatible DINO archive format, descriptor or checkpoint.")
+    if data["camera_order"].tolist() != list(CAMERAS):
+        raise ValueError(f"DINO archive camera order must be {CAMERAS}.")
 
 
-def decide(scores, thresholds, enabled, reason_order=REASONS):
-    scores = torch.as_tensor(scores, dtype=torch.float32)
-    if scores.shape != (3, len(reason_order)) or not torch.isfinite(scores).all():
-        raise ValueError("Expected finite scores for three views and reasons.")
-    if ((scores < 0) | (scores > 1)).any():
-        raise ValueError("Expected scores between 0 and 1.")
-    if not enabled or len(set(enabled)) != len(enabled) or not set(enabled) <= set(reason_order):
-        raise ValueError("No valid enabled reasons.")
-    reasons, evidence, combined = [], {}, {}
-    for reason in enabled:
-        threshold = thresholds.get(reason)
-        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 < threshold <= 1:
-            raise ValueError("Missing or invalid validation threshold for reason.")
-        index = reason_order.index(reason)
-        combined[reason] = scores[:, index].max().item()
-        cameras = [camera for camera_index, camera in enumerate(CAMERAS)
-                   if scores[camera_index, index] >= threshold]
-        if cameras:
-            reasons.append(reason)
-            evidence[reason] = cameras
-    return {"status": "NOK" if reasons else "OK", "reasons": reasons,
-            "reason_scores": combined, "evidence_views": evidence,
-            "checked_reasons": list(enabled),
-            "unchecked_reasons": [reason for reason in reason_order if reason not in enabled]}
-
-
-class BottleClassifier:
-    """Load once, then classify three matched RGB crops or image paths."""
-
-    def __init__(self, checkpoint, device="cpu", demo_dirt=False, binary_checkpoint=None,
-                 binary_aggregation="max", nok_threshold=None):
-        if binary_aggregation not in ("max", "mean"):
-            raise ValueError("Binary aggregation must be max or mean across all three views.")
-        if binary_checkpoint is None and (nok_threshold is not None or binary_aggregation != "max"):
-            raise ValueError("Binary settings require a binary checkpoint.")
-        if binary_checkpoint is not None and demo_dirt:
-            raise ValueError("Binary inference cannot use the untrained demo dirt output.")
-
+def _load_backbone(source_dir, weights_path):
+    root = Path(source_dir).resolve()
+    digest = hashlib.sha256()
+    files = sorted([root / "hubconf.py", *(root / "dinov2").rglob("*.py")])
+    for path in files:
+        digest.update(path.relative_to(root).as_posix().encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    if digest.hexdigest() != SOURCE_SHA256:
+        raise ValueError(f"Expected the unmodified local DINOv2 source at revision {SOURCE_REVISION}.")
+    with Path(weights_path).open("rb") as checkpoint:
+        if hashlib.file_digest(checkpoint, "sha256").hexdigest() != WEIGHTS_SHA256:
+            raise ValueError("Unexpected DINOv2 weights. Use the distilled dinov2_vits14_pretrain.pth backbone.")
+        checkpoint.seek(0)
         state = torch.load(checkpoint, map_location="cpu", weights_only=True)
-        self.reason_schema_version, self.reason_order, self.project_policy = read_reason_schema(
-            state, allow_legacy=True)
-        if state["image_size"] != IMAGE_SIZE:
-            raise ValueError("Checkpoint format does not match this classifier.")
-        if demo_dirt and self.reason_schema_version != 1:
-            raise ValueError("--demo-dirt is legacy-only; v2 contamination needs reviewed training labels.")
+    for name, module in tuple(sys.modules.items()):
+        if name == "dinov2" or name.startswith("dinov2."):
+            filename = getattr(module, "__file__", None)
+            if filename is None or not Path(filename).resolve().is_relative_to(root):
+                raise ValueError("Another DINOv2 source is already imported. Load the pinned source in a fresh process.")
+    sys.path.insert(0, str(root))
+    try:
+        hub = importlib.import_module("dinov2.hub.backbones")
+        model = hub.dinov2_vits14(pretrained=False)
+    finally:
+        sys.path.remove(str(root))
+    model.load_state_dict(state, strict=True)
+    return model.eval().requires_grad_(False)
 
-        self.model = ReasonModel(reason_order=self.reason_order)
-        self.model.load_state_dict(state["model_state"])
-        self.binary_head = None
-        self.binary_threshold = None
-        self.binary_project_policy = None
-        self.binary_policy_unverified = False
-        self.binary_aggregation = binary_aggregation
 
-        if binary_checkpoint is not None:
-            binary = torch.load(binary_checkpoint, map_location="cpu", weights_only=True)
-            supported = ((binary.get("format") == "instructor_visual_ok_nok_v1"
-                          and binary.get("backbone") == "mobilenet_v3_small"
-                          and binary.get("positive_label") == "nok")
-                         or (binary.get("format") == "gass_binary_experiment_v1"
-                             and binary.get("model") == "mobilenet"))
-            if not supported or binary.get("image_size") != IMAGE_SIZE:
-                raise ValueError(f"Expected a supported MobileNet binary checkpoint with image size {IMAGE_SIZE}.")
-            binary_policy = binary.get("project_policy")
-            if binary_policy is not None and binary_policy != PROJECT_POLICY:
-                raise ValueError("Binary checkpoint project policy conflicts with primagaz_only_v1.")
-            self.binary_project_policy = binary_policy
-            self.binary_policy_unverified = binary_policy is None
-            threshold = binary.get("threshold") if nok_threshold is None else nok_threshold
-            if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 <= threshold <= 1:
-                raise ValueError("NOK threshold must be finite and between 0 and 1.")
+def _rgb_image(crop):
+    if isinstance(crop, Image.Image):
+        return crop
+    if isinstance(crop, np.ndarray):
+        if crop.dtype != np.uint8 or crop.ndim != 3 or crop.shape[2] != 3 or min(crop.shape[:2]) == 0:
+            raise ValueError("Provide nonempty uint8 RGB camera crops.")
+        return Image.fromarray(crop)
+    with Image.open(crop) as image:
+        return image.copy()
 
-            weights = binary["state_dict"]
-            expected = self.model.state_dict()
-            expected_encoder = {key: value for key, value in expected.items() if key.startswith("backbone.")}
-            binary_encoder = {key: value for key, value in weights.items() if key.startswith("backbone.")}
-            if set(binary_encoder) != set(expected_encoder) or any(
-                not torch.equal(value, binary_encoder[key]) for key, value in expected_encoder.items()
-            ):
-                raise ValueError("Binary and reason checkpoints must have identical frozen encoders.")
-            head = {key.removeprefix("head."): value for key, value in weights.items()
-                    if key.startswith("head.")}
-            if any(not torch.isfinite(value).all() for value in head.values()):
-                raise ValueError("Binary head contains nonfinite weights.")
-            self.binary_head = nn.Linear(self.model.head.in_features, 1)
-            self.binary_head.load_state_dict(head)
-            self.binary_head.to(device).eval()
-            self.binary_threshold = threshold
 
+class DinoEncoder:
+    """Extract one L2-normalized, layer-normalized final class token per camera."""
+
+    def __init__(self, weights_path, source_dir, device="cpu"):
+        if device == "auto":
+            from .m1_video_parser import select_device
+            device = select_device()
         self.device = device
-        self.model.to(device).eval()
-        self.thresholds = dict(state["thresholds"])
-        self.enabled = list(state["enabled_reasons"])
-        self.demo_only_reasons = []
-        if demo_dirt and "heavy_dirt" not in self.enabled:
-            self.enabled = [reason for reason in self.reason_order
-                            if reason in self.enabled or reason == "heavy_dirt"]
-            self.thresholds["heavy_dirt"] = DEMO_DIRT_THRESHOLD
-            self.demo_only_reasons = ["heavy_dirt"]
-        decide(torch.zeros(3, len(self.reason_order)), self.thresholds,
-               self.enabled, self.reason_order)
+        self.model = _load_backbone(source_dir, weights_path).to(self.device)
 
     @torch.inference_mode()
+    def encode(self, crops):
+        if set(crops) != set(CAMERAS) or any(crop is None for crop in crops.values()):
+            raise ValueError("Provide all three matched camera views.")
+        images = torch.stack([preprocess(_rgb_image(crops[camera])) for camera in CAMERAS])
+        tokens = self.model.forward_features(images.to(self.device))["x_norm_clstoken"]
+        features = torch.nn.functional.normalize(tokens, dim=-1).cpu().numpy()
+        _check_descriptor(features)
+        return features
+
+
+def fitted_digest(features, banks, calibrations, thresholds):
+    """Identify the fitted arrays in wire order without fitting again at startup."""
+    digest = hashlib.sha256()
+    for array, dtype in ((features, "<f8"), (banks, "<i8"), (calibrations, "<i8"), (thresholds, "<f8")):
+        digest.update(np.ascontiguousarray(array, dtype=dtype).tobytes())
+    return digest.hexdigest()
+
+
+def validate_ok_triplets(data):
+    group_ids = data["group_ids"]
+    features = data["features"]
+    if group_ids.ndim != 1 or group_ids.dtype.kind != "U" or features.shape != (len(group_ids), 3, 384):
+        raise ValueError("Expected one ID and three DINO camera descriptors per bottle.")
+    _check_descriptor(features)
+    if data["visual_labels"].tolist() != ["OK"] * len(group_ids):
+        raise ValueError("Reference fitting requires an explicit lecturer visual OK for every bottle.")
+    hashes = data["image_sha256"]
+    if hashes.shape != (len(group_ids), 3) or hashes.dtype.kind != "U":
+        raise ValueError("Expected a source RGB SHA-256 per camera and bottle.")
+    unique = set(hashes.ravel())
+    if len(unique) != hashes.size or any(len(x) != 64 or set(x) - set("0123456789abcdef") for x in unique):
+        raise ValueError("Expected distinct valid RGB SHA-256 values for all reference images.")
+    return group_ids.tolist(), features
+
+
+class DinoReference:
+    """Portable OK references and calibrated thresholds. No images or paths needed at inference."""
+
+    def __init__(self, bundle_path):
+        with np.load(bundle_path, allow_pickle=False) as data:
+            check_metadata(data, REFERENCE_FORMAT)
+            groups, features = validate_ok_triplets(data)
+            self.banks = data["bank_indices"]
+            calibrations = data["calibration_indices"]
+            self.thresholds = data["thresholds"]
+            if (self.banks.shape != (REPEATS, FOLDS, BANK_SIZE) or self.banks.dtype.kind not in "iu"
+                    or self.banks.min() < 0 or self.banks.max() >= len(groups)
+                    or calibrations.shape != (REPEATS, FOLDS, CALIBRATION_SIZE)
+                    or self.thresholds.shape != (REPEATS, FOLDS) or not np.isfinite(self.thresholds).all()):
+                raise ValueError("Invalid reference-bank indices or calibration thresholds.")
+            if fitted_digest(features, self.banks, calibrations, self.thresholds) != data["fitted_sha256"].item():
+                raise ValueError("Reference features, membership or thresholds differ from the fitted bundle.")
+            self.features = features.astype(np.float64, copy=False)
+
+    def nok_votes(self, triplet):
+        if triplet.shape != (3, 384):
+            raise ValueError("Expected exactly three 384-dimensional camera features.")
+        _check_descriptor(triplet)
+        similarity = np.einsum("cd,ncd->cn", triplet, self.features)
+        camera_distances = 1.0 - similarity[:, self.banks].max(axis=-1)
+        fold_votes = camera_distances.mean(axis=0) > self.thresholds
+        return int((fold_votes.sum(axis=1) >= 2).sum())
+
+
+class DinoBottleClassifier:
+    """DINO-only visual OK/NOK, with strict repeat majority and no defect-type output."""
+
+    def __init__(self, bundle_path, weights_path, source_dir, device="cpu"):
+        self.reference = DinoReference(bundle_path)
+        self.encoder = DinoEncoder(weights_path, source_dir, device)
+
     def predict(self, crops, bottle_id=None):
-        if set(crops) != set(CAMERAS) or any(view is None for view in crops.values()):
-            raise ValueError("Provide all three matched views; an incomplete inspection is not OK.")
-        images = [preprocess(crops[camera]) if isinstance(crops[camera], Image.Image)
-                  else read_crop(crops[camera]) for camera in CAMERAS]
-        features = self.model.backbone(torch.stack(images).to(self.device))
-        scores = self.model.head(features).sigmoid().cpu()
-        result = {"bottle_id": bottle_id,
-                  **decide(scores, self.thresholds, self.enabled, self.reason_order),
-                  "reason_schema_version": self.reason_schema_version,
-                  "legacy_reason_schema": self.reason_schema_version == 1,
-                  "reason_order": list(self.reason_order),
-                  "project_policy": self.project_policy,
-                  "demo_only_reasons": self.demo_only_reasons}
-        if self.binary_head is not None:
-            binary_scores = self.binary_head(features).sigmoid().squeeze(1).cpu()
-            if not torch.isfinite(binary_scores).all():
-                raise ValueError("Binary classifier returned nonfinite scores.")
-            view_scores = dict(zip(CAMERAS, binary_scores.tolist()))
-            score = max(view_scores.values()) if self.binary_aggregation == "max" else sum(view_scores.values()) / 3
-            status = "NOK" if score >= self.binary_threshold else "OK"
-            reason_status = result["status"]
-            result.update(reason_status=reason_status, status=status,
-                          decision_source=f"binary_{self.binary_aggregation}",
-                          binary_scores=view_scores, binary_score=score,
-                          binary_aggregation=self.binary_aggregation,
-                          binary_threshold=self.binary_threshold,
-                          binary_project_policy=self.binary_project_policy,
-                          binary_policy_unverified=self.binary_policy_unverified,
-                          reason_unresolved=status == "NOK" and not result["reasons"],
-                          reason_disagreement=status != reason_status)
-        return result
+        votes = self.reference.nok_votes(self.encoder.encode(crops))
+        return {"bottle_id": bottle_id, "status": "NOK" if votes > REPEATS // 2 else "OK",
+                "reasons": [], "decision_source": "dino_nearest_mean",
+                "dino_nok_votes": votes, "dino_total_votes": REPEATS}
+
+    def warmup(self):
+        """Initialize on-device kernels with a synthetic triplet before a timed passage."""
+        self.predict(dict.fromkeys(CAMERAS, Image.new("RGB", (224, 224))))
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description="Classify one matched three-view bottle.")
-    parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--binary-checkpoint", type=Path)
-    parser.add_argument("--binary-aggregation", choices=("max", "mean"))
-    parser.add_argument("--nok-threshold", type=float)
-    for camera in CAMERAS:
-        parser.add_argument("--" + camera.replace("_", "-"), type=Path, required=True)
-    parser.add_argument("--bottle-id", default=None)
-    parser.add_argument("--device", default="cpu")
-    args = parser.parse_args(argv)
-    classifier = BottleClassifier(args.checkpoint, args.device,
-                                  binary_checkpoint=args.binary_checkpoint,
-                                  binary_aggregation=args.binary_aggregation or "max",
-                                  nok_threshold=args.nok_threshold)
-    result = classifier.predict({camera: getattr(args, camera) for camera in CAMERAS}, args.bottle_id)
-    print(json.dumps(result, indent=2))
-    return result
-
-
-__all__ = ["BottleClassifier", "decide", "preprocess"]
+__all__ = [
+    "BANK_SIZE", "CALIBRATION_SIZE", "CAMERAS", "DESCRIPTOR", "DinoBottleClassifier",
+    "DinoEncoder", "DinoReference", "FEATURE_FORMAT", "FOLDS", "REFERENCE_FORMAT",
+    "REPEATS", "SOURCE_REVISION", "SOURCE_SHA256", "WEIGHTS_SHA256", "check_metadata",
+    "fitted_digest", "preprocess", "validate_ok_triplets",
+]

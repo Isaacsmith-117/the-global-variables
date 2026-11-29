@@ -11,18 +11,10 @@ from ultralytics import YOLO
 
 import torch
 
-try:
-    from .pipeline_config import (
-        COLORS, GREY, IMAGE_SIZE, LINE_FRAC, MAX_CROSSING_SPREAD_FRAMES,
-        MIN_MOVE_FRAC, MIN_TRACK_FRAMES, REASON_LABELS, TILE_WIDTH,
-        TRACK_CONFIDENCE, TRACKER, VIDEO_CAMERAS,
-    )
-except ImportError:
-    from pipeline_config import (
-        COLORS, GREY, IMAGE_SIZE, LINE_FRAC, MAX_CROSSING_SPREAD_FRAMES,
-        MIN_MOVE_FRAC, MIN_TRACK_FRAMES, REASON_LABELS, TILE_WIDTH,
-        TRACK_CONFIDENCE, TRACKER, VIDEO_CAMERAS,
-    )
+from .pipeline_config import (
+    COLORS, GREY, IMAGE_SIZE, LINE_FRAC, MAX_CROSSING_SPREAD_FRAMES,
+    MIN_MOVE_FRAC, MIN_TRACK_FRAMES, TILE_WIDTH, TRACK_CONFIDENCE, TRACKER, VIDEO_CAMERAS,
+)
 
 
 MIN_FRAMES = MIN_TRACK_FRAMES
@@ -197,8 +189,6 @@ def bottle_table_row(prediction):
     else:
         ocr_status = "review"
 
-    reasons = ";".join(prediction.get("reasons", [])[:2])
-    visual = visual_status if not reasons else f"{visual_status}:{reasons}"
     short_status = {
         "NOT_CHECKED": "UNCHECKED",
         "INCOMPLETE": "INCOMPLETE",
@@ -206,12 +196,8 @@ def bottle_table_row(prediction):
     visual_status = {
         "NOT_CHECKED": "UNCHECKED",
     }.get(visual_status, visual_status)
-    if reasons:
-        visual = f"{visual_status}:{';'.join(reasons[:2])}"
-    else:
-        visual = visual_status
 
-    return short_status, visual, tare, year, ocr_status
+    return short_status, visual_status, tare, year, ocr_status
 
 
 def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=None):
@@ -271,23 +257,6 @@ def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=N
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
         cv2.putText(panel, ocr_status, (495, y),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
-
-
-def reason_labels(prediction):
-    lines = []
-    if prediction["reasons"]:
-        text = ", ".join(REASON_LABELS.get(reason, reason.replace("_", " "))
-                         for reason in prediction["reasons"])
-        lines.append("Supporting: " + text if "reason_status" in prediction else text)
-    if prediction.get("reason_schema_version") == 1:
-        lines.append("Legacy three-reason schema")
-    if prediction.get("binary_policy_unverified"):
-        lines.append("Binary policy unverified")
-    if prediction.get("reason_unresolved"):
-        lines.append("Reason unresolved")
-    if prediction.get("reason_disagreement"):
-        lines.append("Binary/reason disagreement")
-    return lines
 
 
 class VideoParser:
@@ -388,7 +357,6 @@ class VideoParser:
             raise SystemExit("Could not create the output video.")
 
         seen = set()
-        predictor = args._predictor
         dino = bool(getattr(args, "dino_reference", None))
         for synchronized_frame in range(start, end):
             tiles = []
@@ -416,16 +384,14 @@ class VideoParser:
                     lines = [f"{label} {row.conf:.2f}"]
                     prediction = predictions.get(bottle_id)
                     ready = prediction is not None and synchronized_frame >= prediction["ready_frame"]
-                    if args.classifier or dino:
+                    if dino:
                         status = prediction["status"] if ready else "Inspecting"
                         color = {"OK": (60, 220, 70), "NOK": (70, 70, 255),
                                  "INCOMPLETE": (0, 200, 255)}.get(status, GREY)
                         lines = [f"ID {bottle_id} | Visual: {status}"]
-                        if ready and dino:
+                        if ready:
                             lines.append(f"Station: {prediction['station_action'] or 'visual only'}")
                             lines.extend(prediction["decision_messages"])
-                        elif ready:
-                            lines += reason_labels(prediction)
                     if args.ocr or getattr(args, "fast_ocr", None):
                         reading = {"fields": prediction.get("ocr_fields", {})} if ready else None
                         lines.append(ocr_label(reading) if ready else "OCR: waiting for views")
@@ -438,25 +404,16 @@ class VideoParser:
 
             panel = np.zeros((tile_height, TILE_WIDTH, 3), np.uint8)
             panel_lines = ["THREE-CAMERA BOTTLE INSPECTION", f"Source time: {synchronized_frame / fps:.1f}s"]
-            if args.binary_classifier:
-                panel_lines.append(f"Binary: {predictor.binary_aggregation}, cutoff {predictor.binary_threshold:g}")
-            if args.classifier or dino:
+            if dino:
                 completed = [prediction for prediction in predictions.values()
                              if start <= prediction["ready_frame"] <= synchronized_frame]
                 panel_lines += [f"Visual checked: {sum(p['status'] in ('OK', 'NOK') for p in completed)}   "
                                 f"OK: {sum(p['status'] == 'OK' for p in completed)}   "
                                 f"NOK: {sum(p['status'] == 'NOK' for p in completed)}",
                                 f"Incomplete: {sum(p['status'] == 'INCOMPLETE' for p in completed)}"]
-                if dino:
-                    actions = [p["station_action"] for p in completed]
-                    panel_lines.append(f"Station: PUSH {actions.count('PUSH')}   FILL {actions.count('FILL')}"
-                                       f"   Visual only {actions.count(None)}")
-                elif predictor is not None:
-                    unchecked = [REASON_LABELS.get(reason, reason.replace("_", " "))
-                                 for reason in predictor.reason_order if reason not in predictor.enabled]
-                    schema_label = "1 (legacy)" if predictor.reason_schema_version == 1 else str(predictor.reason_schema_version)
-                    panel_lines.append(f"Reason schema: {schema_label}")
-                    panel_lines.append("Unchecked: " + (", ".join(unchecked) if unchecked else "none"))
+                actions = [p["station_action"] for p in completed]
+                panel_lines.append(f"Station: PUSH {actions.count('PUSH')}   FILL {actions.count('FILL')}"
+                                   f"   Visual only {actions.count(None)}")
             else:
                 panel_lines.append(f"Bottles crossed: {len(seen)}")
             panel_lines = [part for line in panel_lines for part in textwrap.wrap(line, width=48)]
@@ -480,7 +437,7 @@ class VideoParser:
                         "status": "NOT_CHECKED",
                         "final_status": "NOT_CHECKED",
                         "ocr_fields": {},
-                        "reasons": [],
+
                     }
 
             table_top = 26 + 21 * len(panel_lines) + 38

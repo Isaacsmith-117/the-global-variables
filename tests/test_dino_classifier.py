@@ -9,8 +9,8 @@ import numpy as np
 from PIL import Image
 import torch
 
-from src.scripts.modular_pipeline import dino_classifier as dino
-from src.scripts import fit_dino_reference as fit
+from src.scripts.modular_pipeline import m2_classifier as dino
+from src.scripts.helpers import fit_dino_reference as fit
 
 
 def ok_features():

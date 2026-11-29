@@ -55,6 +55,21 @@ OCR_PAD = 4
 OCR_PROPOSAL_CONFIDENCE = 0.01
 OCR_YELLOW = (255, 220, 0)
 OCR_GREEN = (0, 200, 0)
+OCR_SELECTION_CONFIG = {
+    "alpha": 0.5,
+    "fields": {
+        "tare_kg": {
+            "min_field_confidence": None,
+            "min_ocr_confidence": None,
+            "min_margin": None,
+        },
+        "approval_until_date": {
+            "min_field_confidence": None,
+            "min_ocr_confidence": None,
+            "min_margin": None,
+        },
+    },
+}
 
 CLASSIFIER_IMAGE_SIZE = 224
 CLASSIFIER_NORMALIZE_MEAN = (0.485, 0.456, 0.406)

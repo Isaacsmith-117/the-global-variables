@@ -15,12 +15,8 @@ class TimedOCR:
 
     @classmethod
     def from_directory(cls, directory):
-        if __package__:
-            from .fast_ocr import FastBottleOCR
-            from .fast_ocr_models import FastOCRModels
-        else:
-            from fast_ocr import FastBottleOCR
-            from fast_ocr_models import FastOCRModels
+        from .fast_ocr import FastBottleOCR
+        from .fast_ocr_models import FastOCRModels
         models = FastOCRModels(directory)
         models.warmup()
         return cls(FastBottleOCR(models))

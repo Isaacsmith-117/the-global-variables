@@ -5,9 +5,7 @@ from contextlib import redirect_stderr
 from threading import Event
 from unittest.mock import Mock
 
-from src.scripts import ocr_selection
 from src.scripts.modular_pipeline import m3_ocr, orchestrator
-from src.scripts.modular_pipeline.station_decision import station_decision
 from src.scripts.modular_pipeline.timed_ocr import TimedOCR
 
 
@@ -28,7 +26,9 @@ class TimedOCRTests(unittest.TestCase):
         worker.budget_seconds = .05
         first = worker.inspect("first", {}, time.perf_counter())
         self.assertEqual(first["ocr_status"], "timeout")
-        self.assertEqual(station_decision(dict(first, status="OK"), True, 2025)["station_action"], "PUSH")
+        decision = orchestrator.make_final_decision(
+            dict(first, status="OK"), 2025, ocr_enabled=True, station_mode=True)
+        self.assertEqual(decision["station_action"], "PUSH")
 
         busy = worker.inspect("second", {}, time.perf_counter())
         self.assertEqual(busy["ocr_status"], "timeout")
@@ -52,6 +52,5 @@ class TimedOCRTests(unittest.TestCase):
             orchestrator.main(["--ocr", "--fast-ocr", "."])
         with self.assertRaisesRegex(SystemExit, "require --ocr"):
             orchestrator.main(["--fast-ocr", ".", "--ocr-fields", "legacy.pt"])
-        for reselect in (ocr_selection.reselect, m3_ocr.reselect):
-            with self.assertRaisesRegex(ValueError, "Fast OCR"):
-                reselect({"ocr_reader": "ppocr_v6_small", "predictions": []}, {})
+        with self.assertRaisesRegex(ValueError, "Fast OCR"):
+            m3_ocr.reselect({"ocr_reader": "ppocr_v6_small", "predictions": []}, {})
