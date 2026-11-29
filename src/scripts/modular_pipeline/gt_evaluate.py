@@ -1,17 +1,25 @@
 """Link modular-pipeline bottle results to a ground-truth Excel workbook."""
 
 import argparse
+from collections import Counter
+from decimal import Decimal, InvalidOperation
 import json
 import re
 from pathlib import Path
 
 import pandas as pd
 
+if __package__:
+    from .ws8_metrics import TARE_KG_COLUMNS, score_ws8
+else:
+    from ws8_metrics import TARE_KG_COLUMNS, score_ws8
+
 try:
     from openpyxl.formatting.rule import Rule
     from openpyxl.styles.differential import DifferentialStyle
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
+    from openpyxl.styles import Alignment, Font, PatternFill
 except ImportError as error:
     raise SystemExit("Install openpyxl to export results.xlsx.") from error
 
@@ -22,12 +30,11 @@ def _clean_key(value):
     text = str(value).strip()
     if not text:
         return None
-    number = pd.to_numeric(pd.Series([text]), errors="coerce").iloc[0]
-    if pd.notna(number):
-        if float(number).is_integer():
-            return str(int(number))
-        return str(number)
-    return re.sub(r"[^a-z0-9]+", "", text.lower()) or None
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        return text.casefold() if any(char.isalnum() for char in text) else None
+    return number if number.is_finite() else None
 
 
 def _find_column(frame, names):
@@ -50,141 +57,151 @@ def _read_run_metadata(bottles_path):
         return None
 
 
-def _prediction_timestamp(row, prediction_frame, fps, start_frame):
-    elapsed_columns = (
-        "timestamp_seconds", "time_seconds", "ready_time_seconds",
-        "prediction_time_seconds",
-    )
-    for column in elapsed_columns:
-        found = _find_column(pd.DataFrame([row]), (column,))
-        if found is not None:
-            numeric = pd.to_numeric(pd.Series([row[found]]), errors="coerce").iloc[0]
-            if pd.notna(numeric):
-                return float(numeric), "elapsed"
-
-    for column in ("timestamp", "Time"):
-        found = _find_column(pd.DataFrame([row]), (column,))
-        if found is not None:
-            value = row[found]
-            if pd.notna(value):
-                parsed = pd.to_datetime(value, errors="coerce")
-                if pd.notna(parsed):
-                    return parsed.to_pydatetime(), "absolute"
-
-    if prediction_frame is not None:
-        value = row.get(prediction_frame)
-        numeric = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
-        if fps is not None and pd.notna(numeric):
-            frame_offset = start_frame or 0
-            return float(numeric - frame_offset) / float(fps), "elapsed"
-    return None
+def _key_column(frame, names):
+    name = _find_column(frame, names)
+    if name is None:
+        return pd.Series(None, index=frame.index, dtype=object)
+    return frame[name].map(_clean_key)
 
 
-def _ground_truth_timestamps(frame, gt_time_column):
-    if gt_time_column is None:
-        return None
-    parsed = pd.to_datetime(frame[gt_time_column], errors="coerce")
-    valid = parsed.dropna()
-    if valid.empty:
-        return pd.Series(pd.NaT, index=frame.index), None
-    origin = valid.iloc[0]
-    seconds = (parsed - origin).dt.total_seconds()
-    return seconds, origin
+def _prediction_seconds(predictions, origin, fps, start_frame):
+    seconds = pd.Series(float("nan"), index=predictions.index)
+    for name in ("timestamp_seconds", "time_seconds", "ready_time_seconds", "prediction_time_seconds"):
+        column = _find_column(predictions, (name,))
+        if column is not None:
+            seconds = seconds.fillna(pd.to_numeric(predictions[column], errors="coerce"))
+    if pd.notna(origin):
+        for name in ("timestamp", "Time"):
+            column = _find_column(predictions, (name,))
+            if column is not None:
+                absolute = pd.to_datetime(predictions[column], errors="coerce", utc=True)
+                seconds = seconds.fillna((absolute - origin).dt.total_seconds())
+    column = _find_column(predictions, ("ready_frame", "frame", "ready frame"))
+    if column is not None and fps is not None and fps > 0:
+        frames = pd.to_numeric(predictions[column], errors="coerce")
+        seconds = seconds.fillna((frames - start_frame) / fps)
+    return seconds
+
+
+def _unique_keys(values):
+    values = values.dropna().drop_duplicates(keep=False)
+    return dict(zip(values, values.index))
+
+
+def _match_passages(references, predictions, time_tolerance):
+    """Reserve stronger identifiers throughout the workbook before using weaker evidence."""
+    matches = {}
+    used = set()
+
+    def sequences_conflict(ref, pred):
+        left = references.at[ref, "sequence"]
+        right = predictions.at[pred, "sequence"]
+        return pd.notna(left) and pd.notna(right) and left != right
+
+    for key in ("sequence", "bottle_id"):
+        ref_keys = _unique_keys(references[key].drop(index=list(matches)))
+        pred_keys = _unique_keys(predictions[key].drop(index=list(used)))
+        for value in ref_keys.keys() & pred_keys.keys():
+            ref, pred = ref_keys[value], pred_keys[value]
+            if key == "bottle_id" and sequences_conflict(ref, pred):
+                continue
+            matches[ref] = (pred, key)
+            used.add(pred)
+
+    # Clock proximity can resolve independently numbered bottles. It cannot override
+    # an identifier that points elsewhere or distinguish competing nearby passages.
+    shared_ids = set(references["bottle_id"].dropna()) & set(predictions["bottle_id"].dropna())
+    ref_times = references["seconds"].drop(index=list(matches)).dropna()
+    pred_times = predictions["seconds"].drop(index=list(used)).dropna()
+    candidates = []
+    for ref, seconds in ref_times.items():
+        nearby = pred_times[(pred_times - seconds).abs() <= time_tolerance]
+        ref_id = references.at[ref, "bottle_id"]
+        for pred in nearby.index:
+            pred_id = predictions.at[pred, "bottle_id"]
+            if sequences_conflict(ref, pred):
+                continue
+            if pd.notna(ref_id) and pd.notna(pred_id) and ref_id != pred_id:
+                if ref_id in shared_ids or pred_id in shared_ids:
+                    continue
+            candidates.append((ref, pred))
+    ref_count = Counter(ref for ref, _ in candidates)
+    pred_count = Counter(pred for _, pred in candidates)
+    for ref, pred in candidates:
+        if ref_count[ref] == 1 and pred_count[pred] == 1:
+            matches[ref] = (pred, "timestamp")
+    return matches
 
 
 def evaluate(ground_truth_path, bottles_path, output_path, fps=None,
              time_tolerance=3.0, time_offset=0.0):
     ground_truth = pd.read_excel(ground_truth_path)
     predictions = pd.read_csv(bottles_path)
+    ref_keys = pd.DataFrame({
+        "sequence": _key_column(ground_truth, ("Sequence", "cylinder_sequence")),
+        "bottle_id": _key_column(ground_truth, ("id", "bottle_id")),
+    })
+    time_column = _find_column(ground_truth, ("Time", "timestamp"))
+    times = pd.Series(pd.NaT, index=ground_truth.index, dtype="datetime64[ns, UTC]")
+    if time_column is not None:
+        times = pd.to_datetime(ground_truth[time_column], errors="coerce", utc=True)
+    valid_times = times.dropna()
+    origin = valid_times.iloc[0] if not valid_times.empty else pd.NaT
+    ref_keys["seconds"] = (times - origin).dt.total_seconds() + time_offset
 
-    if predictions.empty:
-        result = ground_truth.copy()
-    else:
-        gt_id = _find_column(ground_truth, ("id", "bottle_id", "bottle id"))
-        gt_time = _find_column(ground_truth, ("Time", "timestamp", "time"))
+    metadata = _read_run_metadata(Path(bottles_path)) or {}
+    pred_keys = pd.DataFrame({
+        "sequence": _key_column(predictions, ("Sequence", "bottle_sequence", "cylinder_sequence")),
+        "bottle_id": _key_column(predictions, ("bottle_id", "id")),
+        "seconds": _prediction_seconds(predictions, origin, fps or metadata.get("fps"),
+                                       metadata.get("start_frame") or 0),
+    })
+    matches = _match_passages(ref_keys, pred_keys, time_tolerance)
 
-        prediction_id = _find_column(predictions, ("bottle_id", "id", "bottle id"))
-        prediction_frame = _find_column(predictions, ("ready_frame", "frame", "ready frame"))
+    # The lecturer sheet includes unnumbered notes containing only tare values.
+    presented = ref_keys.notna().any(axis=1)
+    if "Primagaz_status" in ground_truth:
+        presented |= ground_truth["Primagaz_status"].astype("string").str.strip().str.upper().isin(["OK", "NOK"])
+    methods = ["unmatched_reference" if present else None for present in presented]
+    result = ground_truth.copy()
+    if not predictions.empty:
+        source_rows = {ref: pred for ref, (pred, _) in matches.items()}
+        prediction_order = [source_rows.get(ref) for ref in ground_truth.index]
+        linked = predictions.reindex(prediction_order).set_axis(ground_truth.index)
+        result = pd.concat([ground_truth, linked.add_suffix("_prediction")], axis=1)
+        for ref, (_, method) in matches.items():
+            methods[ref] = method
+        remaining = predictions.drop(index=list(source_rows.values()))
+        result = pd.concat([result, remaining.add_suffix("_prediction")], ignore_index=True)
+        methods.extend(["unmatched_prediction"] * len(remaining))
 
-        metadata = _read_run_metadata(bottles_path)
-        start_frame = None
-        if metadata:
-            fps = fps or metadata.get("fps")
-            start_frame = metadata.get("start_frame")
-
-        gt_seconds, gt_origin = _ground_truth_timestamps(ground_truth, gt_time)
-
-        output_rows = []
-        used_predictions = set()
-
-        for gt_index, gt_row in ground_truth.iterrows():
-            match_index = None
-
-            if gt_id is not None and prediction_id is not None:
-                gt_id_key = _clean_key(gt_row.get(gt_id))
-                if gt_id_key:
-                    for prediction_index, prediction_row in predictions.iterrows():
-                        if prediction_index in used_predictions:
-                            continue
-                        if _clean_key(prediction_row.get(prediction_id)) == gt_id_key:
-                            match_index = prediction_index
-                            break
-
-            if match_index is None and gt_seconds is not None:
-                gt_seconds_value = gt_seconds.loc[gt_index]
-                if pd.notna(gt_seconds_value):
-                    gt_elapsed = float(gt_seconds_value) + float(time_offset)
-                    best_index = None
-                    best_difference = float("inf")
-                    for prediction_index, prediction_row in predictions.iterrows():
-                        if prediction_index in used_predictions:
-                            continue
-                        timestamp = _prediction_timestamp(
-                            prediction_row, prediction_frame, fps, start_frame)
-                        if timestamp is None:
-                            continue
-                        timestamp_value, timestamp_kind = timestamp
-                        if timestamp_kind == "absolute":
-                            if gt_origin is None:
-                                continue
-                            prediction_elapsed = (
-                                pd.Timestamp(timestamp_value) - gt_origin
-                            ).total_seconds()
-                        else:
-                            prediction_elapsed = float(timestamp_value)
-                        difference = abs(prediction_elapsed - gt_elapsed)
-                        if difference < best_difference:
-                            best_difference = difference
-                            best_index = prediction_index
-                    if best_index is not None and best_difference <= float(time_tolerance):
-                        match_index = best_index
-
-            combined = gt_row.to_dict()
-            if match_index is not None:
-                used_predictions.add(match_index)
-                for column, value in predictions.loc[match_index].items():
-                    combined[f"{column}_prediction"] = value
-            output_rows.append(combined)
-
-        result = pd.DataFrame(output_rows)
-
-        remaining = predictions.loc[~predictions.index.isin(used_predictions)]
-        if not remaining.empty:
-            remaining_rows = []
-            for _, prediction_row in remaining.iterrows():
-                row = {column: pd.NA for column in ground_truth.columns}
-                for column, value in prediction_row.items():
-                    row[f"{column}_prediction"] = value
-                remaining_rows.append(row)
-
-            result = pd.concat(
-                [result, pd.DataFrame(remaining_rows)], ignore_index=True, sort=False
-            )
-
+    result["match_method"] = methods
+    result, metrics = score_ws8(result)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+        metrics.to_excel(writer, index=False, sheet_name="Metrics")
+        summary = writer.sheets["Metrics"]
+        summary.freeze_panes = "B2"
+        summary.column_dimensions["A"].width = 34
+        summary.column_dimensions["B"].width = 22
+        summary.column_dimensions["C"].width = 76
+        for cell in summary[1]:
+            cell.fill = PatternFill(fill_type="solid", fgColor="224455")
+            cell.font = Font(bold=True, color="FFFFFF")
+        for name, value, basis in list(summary.rows)[1:]:
+            for cell in (name, value, basis):
+                cell.alignment = Alignment(vertical="center", wrap_text=True)
+            summary.row_dimensions[name.row].height = 32
+            if "RMSE" in name.value and name.value.endswith("(g)"):
+                value.number_format = "0.00"
+            elif name.value == "Observed dangerous fills (%)":
+                value.number_format = "0.00%"
+            elif name.value == "PUSH F3":
+                value.number_format = "0.000"
+            if value.number_format != "General":
+                value.font = Font(bold=True, color="184A58")
         result.to_excel(writer, index=False, sheet_name="Results")
         worksheet = writer.sheets["Results"]
 
@@ -229,6 +246,10 @@ def evaluate(ground_truth_path, bottles_path, output_path, fps=None,
                 )
 
         for column_index, column_name in enumerate(result.columns, start=1):
+            if column_name in TARE_KG_COLUMNS:
+                letter = worksheet.cell(row=1, column=column_index).column_letter
+                for cell in worksheet[letter][1:]:
+                    cell.number_format = "0.0"
             if column_name in prediction_columns:
                 values = [str(value) for value in result[column_name].dropna().tolist()]
                 max_length = max([len(str(column_name)), *[len(value) for value in values]])
