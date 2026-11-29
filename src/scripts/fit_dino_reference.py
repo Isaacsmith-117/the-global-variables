@@ -14,7 +14,7 @@ import torch
 if __package__:
     from .modular_pipeline import dino_classifier as dino
 else:
-    import dino_classifier as dino
+    from modular_pipeline import dino_classifier as dino
 
 
 def normal_splits(group_ids):

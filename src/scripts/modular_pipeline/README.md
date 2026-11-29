@@ -66,7 +66,7 @@ Place the fitted reference bundle, the `dinov2_vits14_pretrain.pth` backbone and
 If you already have the fitted bundle, go straight to the video command. To build one, prepare a CSV with columns `bottle_id,visual_label,front,back_left,back_right`. Use one row per physical bottle, at least 63 distinct development bottles with `visual_label=OK`, and three tight camera crop paths per row. Relative paths are resolved from the CSV directory.
 
 ```powershell
-python -m src.scripts.modular_pipeline.fit_dino_reference --manifest data/reviewed_ok.csv --weights data/models/dinov2_vits14_pretrain.pth --source-dir data/models/dinov2 --output data/models/dino-reference.npz --device cpu
+python -m src.scripts.fit_dino_reference --manifest data/reviewed_ok.csv --weights data/models/dinov2_vits14_pretrain.pth --source-dir data/models/dinov2 --output data/models/dino-reference.npz --device cpu
 ```
 
 For a video run, the pipeline infers offsets when the camera crossing sequences align unambiguously. Add `--camera-offsets 0 $rightOffset $frontOffset` if inference fails or produces incorrect matching. Here `--weights` selects the bottle detector and `--dino-weights` selects the visual encoder.
@@ -75,7 +75,7 @@ For a video run, the pipeline infers offsets when the camera crossing sequences 
 python -m src.scripts.modular_pipeline.orchestrator --weights data/models/detector.pt --videos back_left.mp4 back_right.mp4 front.mp4 --dino-reference data/models/dino-reference.npz --dino-weights data/models/dinov2_vits14_pretrain.pth --dino-source data/models/dinov2 --device cpu --output src/runs/dino --no-display
 ```
 
-From a standalone copy of this folder, run `python fit_dino_reference.py` or `python orchestrator.py` with the same flags. Add `--ocr --inspection-year YYYY` to evaluate station clearance for the recording year. With OCR disabled, a visual OK alone leaves the station action empty.
+Run the reference fitter with `python src/scripts/fit_dino_reference.py` or `python -m src.scripts.fit_dino_reference`. From a standalone copy of the `modular_pipeline` folder, run `python orchestrator.py` with the same flags. Add `--ocr --inspection-year YYYY` to evaluate station clearance for the recording year. With OCR disabled, a visual OK alone leaves the station action empty.
 
 Per-bottle `inspection_seconds` starts after matching, just before the runner seeks and decodes the three crop frames. It includes crop extraction, the warmed classifier, optional OCR and the station decision. Model startup, tracking, waiting for cameras, rendering and physical actuation are outside this timer.
 
@@ -109,4 +109,6 @@ Use `gt_evaluate.py` to copy the ground truth into `results.xlsx` and place the 
 python src/scripts/modular_pipeline/gt_evaluate.py --bottles src/runs/modular_pipeline/bottles.csv --ground-truth ground_truth.xlsx --output src/runs/modular_pipeline/results.xlsx
 ```
 
-Matching uses exact prediction/ground-truth sequence values first, then bottle IDs, and finally elapsed or absolute timestamps within `--time-tolerance` seconds (default 3). FPS is read from sibling `predictions.json` when available; use `--fps` otherwise. Every pipeline prediction that remains unmatched is appended below the ground-truth rows. Prediction columns use a `_prediction` suffix and have green backgrounds.
+Matching uses normalized bottle IDs first, then the nearest elapsed or absolute timestamp within `--time-tolerance` seconds (default 3). Sequence columns are ignored. FPS and the run start frame are read from sibling `predictions.json` for frame-based timestamps; use `--fps` otherwise. Every pipeline prediction that remains unmatched is appended below the ground-truth rows. Prediction columns use a `_prediction` suffix and have green backgrounds.
+
+The evaluation worksheet keeps its filterable header and uses conditional formatting to stripe ground-truth columns in blue and prediction columns in green. This avoids changing or validating ground-truth headers.

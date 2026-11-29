@@ -8,7 +8,10 @@ from pathlib import Path
 import pandas as pd
 
 try:
-    from openpyxl.styles import PatternFill
+    from openpyxl.formatting.rule import Rule
+    from openpyxl.styles.differential import DifferentialStyle
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
 except ImportError as error:
     raise SystemExit("Install openpyxl to export results.xlsx.") from error
 
@@ -98,12 +101,9 @@ def evaluate(ground_truth_path, bottles_path, output_path, fps=None,
         result = ground_truth.copy()
     else:
         gt_id = _find_column(ground_truth, ("id", "bottle_id", "bottle id"))
-        gt_sequence = _find_column(ground_truth, ("Sequence", "sequence", "cylinder_sequence"))
         gt_time = _find_column(ground_truth, ("Time", "timestamp", "time"))
 
         prediction_id = _find_column(predictions, ("bottle_id", "id", "bottle id"))
-        prediction_sequence = _find_column(
-            predictions, ("Sequence", "sequence", "bottle_sequence", "cylinder_sequence"))
         prediction_frame = _find_column(predictions, ("ready_frame", "frame", "ready frame"))
 
         metadata = _read_run_metadata(bottles_path)
@@ -120,17 +120,7 @@ def evaluate(ground_truth_path, bottles_path, output_path, fps=None,
         for gt_index, gt_row in ground_truth.iterrows():
             match_index = None
 
-            if gt_sequence is not None and prediction_sequence is not None:
-                gt_sequence_key = _clean_key(gt_row.get(gt_sequence))
-                if gt_sequence_key:
-                    for prediction_index, prediction_row in predictions.iterrows():
-                        if prediction_index in used_predictions:
-                            continue
-                        if _clean_key(prediction_row.get(prediction_sequence)) == gt_sequence_key:
-                            match_index = prediction_index
-                            break
-
-            if match_index is None and gt_id is not None and prediction_id is not None:
+            if gt_id is not None and prediction_id is not None:
                 gt_id_key = _clean_key(gt_row.get(gt_id))
                 if gt_id_key:
                     for prediction_index, prediction_row in predictions.iterrows():
@@ -202,16 +192,44 @@ def evaluate(ground_truth_path, bottles_path, output_path, fps=None,
             column for column in result.columns
             if str(column).endswith("_prediction")
         ]
-        green_fill = PatternFill(fill_type="solid", fgColor="C6EFCE")
+        ground_truth_width = len(ground_truth.columns)
+        last_row = worksheet.max_row
+        if ground_truth_width:
+            ground_truth_header = PatternFill(fill_type="solid", fgColor="4472C4")
+            ground_truth_stripe = PatternFill(bgColor="FFDDEBF7")
+            for column_index in range(1, ground_truth_width + 1):
+                cell = worksheet.cell(row=1, column=column_index)
+                cell.fill = ground_truth_header
+                cell.font = Font(color="FFFFFF", bold=True)
+            if last_row >= 2:
+                ground_truth_range = (
+                    f"A2:{get_column_letter(ground_truth_width)}{last_row}")
+                worksheet.conditional_formatting.add(
+                    ground_truth_range,
+                    Rule(type="expression", formula=["MOD(ROW(),2)=0"],
+                         dxf=DifferentialStyle(fill=ground_truth_stripe)),
+                )
 
-        for cell in worksheet[1]:
-            if cell.value in prediction_columns:
-                cell.fill = green_fill
+        if prediction_columns:
+            prediction_start = ground_truth_width + 1
+            prediction_header = PatternFill(fill_type="solid", fgColor="548235")
+            prediction_stripe = PatternFill(bgColor="FFE2F0D9")
+            for column_index in range(prediction_start, worksheet.max_column + 1):
+                cell = worksheet.cell(row=1, column=column_index)
+                cell.fill = prediction_header
+                cell.font = Font(color="FFFFFF", bold=True)
+            if last_row >= 2:
+                prediction_range = (
+                    f"{get_column_letter(prediction_start)}2:"
+                    f"{get_column_letter(worksheet.max_column)}{last_row}")
+                worksheet.conditional_formatting.add(
+                    prediction_range,
+                    Rule(type="expression", formula=["MOD(ROW(),2)=0"],
+                         dxf=DifferentialStyle(fill=prediction_stripe)),
+                )
+
         for column_index, column_name in enumerate(result.columns, start=1):
             if column_name in prediction_columns:
-                for row_index in range(2, worksheet.max_row + 1):
-                    worksheet.cell(row=row_index, column=column_index).fill = green_fill
-
                 values = [str(value) for value in result[column_name].dropna().tolist()]
                 max_length = max([len(str(column_name)), *[len(value) for value in values]])
                 worksheet.column_dimensions[worksheet.cell(row=1, column=column_index).column_letter].width = min(max_length + 2, 45)
