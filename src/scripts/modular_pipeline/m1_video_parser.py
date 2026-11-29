@@ -165,6 +165,13 @@ def ocr_label(reading):
 
 def bottle_table_row(prediction):
     """Build compact inspection values for the on-video bottle table."""
+    if "station_action" in prediction:
+        tare_value = prediction["tare_kg"]
+        tare = f"{tare_value:g}" if tare_value is not None else "-"
+        year = str(prediction["approval_until_year"] or "-")
+        statuses = (prediction["tare_status"], prediction["approval_status"])
+        ocr_status = statuses[0] if statuses[0] == statuses[1] else "review"
+        return prediction["station_action"] or "-", prediction["visual_status"], tare, year, ocr_status
     final_status = prediction.get("final_status", prediction.get("status", "INCOMPLETE"))
     visual_status = prediction.get("status", "INCOMPLETE")
 
@@ -224,7 +231,8 @@ def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=N
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
 
     header_y = table_top + 25
-    columns = ((20, "ID"), (55, "FINAL"), (175, "VISUAL"),
+    decision_heading = "ACTION" if "station_action" in completed[0] else "FINAL"
+    columns = ((20, "ID"), (55, decision_heading), (175, "VISUAL"),
                (350, "TARE"), (420, "YEAR"), (495, "OCR"))
     for x, label in columns:
         cv2.putText(panel, label, (x, header_y), cv2.FONT_HERSHEY_SIMPLEX,
@@ -247,6 +255,7 @@ def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=N
                           (0, 220, 255), -1)
 
         status_color = {"OK": (60, 220, 70), "NOK": (70, 70, 255),
+                        "FILL": (60, 220, 70), "PUSH": (70, 70, 255),
                         "INCOMPLETE": (0, 200, 255)}.get(final_status, (180, 180, 180))
         cv2.putText(panel, str(prediction.get("bottle_id", "-")), (20, y),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
@@ -380,6 +389,7 @@ class VideoParser:
 
         seen = set()
         predictor = args._predictor
+        dino = bool(getattr(args, "dino_reference", None))
         for synchronized_frame in range(start, end):
             tiles = []
             for camera_index, capture in enumerate(captures):
@@ -406,14 +416,17 @@ class VideoParser:
                     lines = [f"{label} {row.conf:.2f}"]
                     prediction = predictions.get(bottle_id)
                     ready = prediction is not None and synchronized_frame >= prediction["ready_frame"]
-                    if args.classifier:
+                    if args.classifier or dino:
                         status = prediction["status"] if ready else "Inspecting"
                         color = {"OK": (60, 220, 70), "NOK": (70, 70, 255),
                                  "INCOMPLETE": (0, 200, 255)}.get(status, GREY)
                         lines = [f"ID {bottle_id} | Visual: {status}"]
-                        if ready:
+                        if ready and dino:
+                            lines.append(f"Station: {prediction['station_action'] or 'visual only'}")
+                            lines.extend(prediction["decision_messages"])
+                        elif ready:
                             lines += reason_labels(prediction)
-                    if args.ocr:
+                    if args.ocr or getattr(args, "fast_ocr", None):
                         reading = {"fields": prediction.get("ocr_fields", {})} if ready else None
                         lines.append(ocr_label(reading) if ready else "OCR: waiting for views")
                     x1, y1, x2, y2 = int(row.x1 * sx), int(row.y1 * sy), int(row.x2 * sx), int(row.y2 * sy)
@@ -427,14 +440,18 @@ class VideoParser:
             panel_lines = ["THREE-CAMERA BOTTLE INSPECTION", f"Source time: {synchronized_frame / fps:.1f}s"]
             if args.binary_classifier:
                 panel_lines.append(f"Binary: {predictor.binary_aggregation}, cutoff {predictor.binary_threshold:g}")
-            if args.classifier:
+            if args.classifier or dino:
                 completed = [prediction for prediction in predictions.values()
                              if start <= prediction["ready_frame"] <= synchronized_frame]
                 panel_lines += [f"Visual checked: {sum(p['status'] in ('OK', 'NOK') for p in completed)}   "
                                 f"OK: {sum(p['status'] == 'OK' for p in completed)}   "
                                 f"NOK: {sum(p['status'] == 'NOK' for p in completed)}",
                                 f"Incomplete: {sum(p['status'] == 'INCOMPLETE' for p in completed)}"]
-                if predictor is not None:
+                if dino:
+                    actions = [p["station_action"] for p in completed]
+                    panel_lines.append(f"Station: PUSH {actions.count('PUSH')}   FILL {actions.count('FILL')}"
+                                       f"   Visual only {actions.count(None)}")
+                elif predictor is not None:
                     unchecked = [REASON_LABELS.get(reason, reason.replace("_", " "))
                                  for reason in predictor.reason_order if reason not in predictor.enabled]
                     schema_label = "1 (legacy)" if predictor.reason_schema_version == 1 else str(predictor.reason_schema_version)

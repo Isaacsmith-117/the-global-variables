@@ -28,6 +28,8 @@ def load_selection(path=None):
 
 def reselect(document, config):
     """Update selection in standalone or three-camera JSON, leaving raw evidence intact."""
+    if document.get("ocr_reader") == "ppocr_v6_small":
+        raise ValueError("Fast OCR uses its own camera voting. Replay it on the original bottle crops.")
     def update_view(view):
         view["fields"] = select_fields({"image": view}, config) if view["proposals"] else {}
 
