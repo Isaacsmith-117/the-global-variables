@@ -120,4 +120,18 @@ Use `gt_evaluate.py` to copy the ground truth into `results.xlsx` and place the 
 python src/scripts/modular_pipeline/gt_evaluate.py --bottles src/runs/modular_pipeline/bottles.csv --ground-truth ground_truth.xlsx --output src/runs/modular_pipeline/results.xlsx
 ```
 
-Matching uses exact prediction/ground-truth sequence values first, then bottle IDs, and finally elapsed or absolute timestamps within `--time-tolerance` seconds (default 3). FPS is read from sibling `predictions.json` when available; use `--fps` otherwise. Every pipeline prediction that remains unmatched is appended below the ground-truth rows. Prediction columns use a `_prediction` suffix and have green backgrounds.
+The exporter matches unique sequences across the workbook first, then unique bottle IDs. A timestamp can link the remaining rows when each row has only one compatible counterpart within `--time-tolerance` seconds (default 3). FPS comes from the sibling `predictions.json` or `--fps`. Unmatched predictions appear below the reference rows. Prediction columns have the suffix `_prediction` and green backgrounds.
+
+The workbook opens on **Metrics**. It reports the three Workshop 8 scores and the counts behind them.
+
+| Metric | Calculation |
+| --- | --- |
+| Observed dangerous fills | Number of linked `FILL` actions with predicted tare at least 500 g above lecturer `tarra`, divided by every presented reference bottle. Inspect the unknown and unmatched counts alongside this percentage. Exactly +500 g counts as dangerous and is reported separately. |
+| PUSH F3 | Compare `station_action` (PUSH/FILL) with `Primagaz_status` (NOK/OK). Score paired, known actions as `10 × TP / (10 × TP + 9 × FN + FP)`, with PUSH as positive. |
+| Tare RMSE in grams | Truncate both the AI and lecturer tare to one decimal place in kilograms, then compute the root mean squared difference in grams. For example, 10.68 kg becomes 10.6 kg. This includes bottles the station pushed. Blanks and uncertain values such as `15.6?` are excluded. |
+
+The scorer uses synchronized passages inside the recorded clip. A partial camera crossing or a prediction prepared outside the clip contributes no station decision or tare error. A bottle pushed because OCR failed still counts as a PUSH. When the CSV includes `tare_status`, only `accepted` readings contribute a tare value. Older exports without these metadata columns use the evidence available. The safety percentage always uses the full count of presented reference bottles.
+
+The Results sheet stores the lecturer, plant and predicted tare weights in kilograms to one decimal place. A value of 10.68 is stored as 10.6, and uncertain entries such as `10.68?` become `10.6?`. The exporter calculates `tare_error_g`, dangerous fills and the full-precision RMSE from the original readings before truncating the kilogram cells.
+
+**Results** shows how each row was matched, signed tare error in grams (prediction minus lecturer), and whether a dangerous fill was observed. A blank flag means the outcome is unknown or the row is outside the evaluation. A bottle ID assigned by order gives a provisional comparison until the physical passage is verified. Unlinked predictions and reference rows containing only tare notes are excluded from the presented-bottle count. A metric displays `N/A` when the available data cannot define it.
