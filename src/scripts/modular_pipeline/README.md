@@ -48,7 +48,7 @@ With `--ocr-fields path/to/field-detector.pt`, the pipeline additionally loads a
 
 The selection code in `m3_ocr.py` parses only complete, unambiguous numeric spans. It checks tare values against 5–25 kg and approval dates against years 2000–2040, then combines OCR confidence, field-detection confidence, agreement between EasyOCR and PARSeq, and a configured margin between competing values. Scores are ranking heuristics, not probabilities. The default thresholds are defined in `pipeline_config.py`; they are null, so supply configured thresholds with `--ocr-selection-config path/to/config.json` for candidates to be accepted. Selected fields can be `accepted`, `missing`, `out_of_range`, `unconfigured`, `unscored`, `low_confidence` or `ambiguous`; only accepted, plausible values qualify for the final decision.
 
-Install the OCR dependencies from `requirements-ocr.txt`. The field detector additionally requires Ultralytics, provided by the project’s main dependencies.
+Install all project and OCR dependencies from `requirements.txt`. The field detector additionally requires Ultralytics, included there.
 
 ## DINO visual classifier
 
@@ -79,14 +79,13 @@ Add `--fast-ocr data/models/fast-ocr` to the video command to read tare and appr
 Install the runtime and point the flag at your prepared model folder.
 
 ```sh
-python -m pip install -r requirements.txt -r requirements-ocr-fast.txt
+python -m pip install -r requirements.txt
 python -m src.scripts.modular_pipeline.orchestrator --videos back_left.mp4 back_right.mp4 front.mp4 --fast-ocr data/models/fast-ocr --output src/runs/fast-ocr --no-display
 ```
 
 To build the folder once, use the team's November 19 YOLOv8n **OCR field detector** (`yolov8n-ocr-20261119-141939/weights/best.pt`) and the original small recognizer. The builder checks both input hashes. The resulting folder can be copied to the machine running the inspection. [Download the pinned PP-OCRv6 recognizer](https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx)
 
 ```sh
-python -m pip install onnx==1.23.2
 python -m src.scripts.helpers.prepare_fast_ocr_models --field-weights path/to/ocr-field/weights/best.pt --recognizer path/to/PP-OCRv6_rec_small.onnx --output data/models/fast-ocr
 ```
 

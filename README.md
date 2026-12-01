@@ -11,7 +11,7 @@ From the repository root, create a Python 3.13 environment. The commands below u
 ```sh
 python3.13 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt -r requirements-ocr-fast.txt
+python -m pip install -r requirements.txt
 ```
 
 **Inputs and models.** Obtain the team's authorized `13_44` videos, reference workbook and saved tracks. Put them at the paths below. The [bottle detector](src/models/cosminCloud101Epochs.pt) ships in Git. Place the pinned DINOv2 source and encoder, fitted OK-bottle reference, and fast OCR bundle under `data/models/`. The pipeline guide covers [DINO setup](src/scripts/modular_pipeline/README.md#dino-visual-classifier) and [OCR model preparation](src/scripts/modular_pipeline/README.md#fast-ocr). Keep plant footage, workbooks and derived bottle data local.
