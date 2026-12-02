@@ -1,6 +1,7 @@
 """Numeric parsing and field selection shared by the modular and original readers."""
 
 from datetime import date
+from decimal import Decimal
 import re
 
 NUMERIC = re.compile(r"[0-9]+(?:\s*[.,/-]\s*[0-9]+)*")
@@ -11,6 +12,11 @@ LIMITS = {"min_field_confidence", "min_ocr_confidence", "min_margin"}
 MIN_DATE_YEAR = 2000  # older stamped dates, e.g. manufacture years, are not candidates (#37)
 MAX_DATE_YEAR = 2040  # recordings are from 2025 and an approval lasts at most 15 years
 TARE_RANGE_KG = (5.0, 25.0)  # plausible tare of these cylinders; other values are misreads
+
+
+def marking_key(field, value):
+    """Compare tare readings at tenths of a kilogram and approval years exactly."""
+    return int(Decimal(str(value)) * 10) if field == "tare_kg" else int(value)
 
 
 def parse_candidates(field, text):

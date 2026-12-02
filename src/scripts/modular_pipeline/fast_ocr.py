@@ -104,6 +104,45 @@ def _select(readings, field, mode):
                 best=best["observations"][0] if best else None, alternatives=alternatives)
 
 
+def combine_position_fields(position_fields):
+    """Vote on each printed field using one vote per camera exposure, irrespective of transforms."""
+    fields = {}
+    for field in OCR_FIELDS:
+        middle = position_fields["middle"][field]
+        evidence = defaultdict(dict)
+        for readings in position_fields.values():
+            reading = readings[field]
+            value = reading["value"]
+            if value is None:
+                continue
+            winner = next(a for a in reading["alternatives"] if a["value"] == value)
+            for row in winner["observations"]:
+                image = (row["camera"], row["frame"])
+                evidence[value].setdefault(image, row)
+
+        if not evidence:
+            fields[field] = middle
+            continue
+        ranked = []
+        for value, images in evidence.items():
+            cameras = sorted({camera for camera, _ in images})
+            ranked.append(dict(value=value, exposures=len(images), support_views=cameras,
+                               observations=list(images.values())))
+
+        def support(candidate):
+            return candidate["exposures"], len(candidate["support_views"])
+
+        ranked.sort(key=support, reverse=True)
+        top = ranked[0]
+        if len(ranked) > 1 and support(top) == support(ranked[1]):
+            status = "ambiguous"
+        else:
+            status = "accepted"
+        fields[field] = dict(status=status, value=top["value"] if status == "accepted" else None,
+                             best=top["observations"][0], alternatives=ranked)
+    return fields
+
+
 def _tilt(image, degrees):
     h, w = image.shape[:2]
     transform = cv2.getRotationMatrix2D((w / 2, h / 2), degrees, 1)
@@ -129,8 +168,11 @@ class FastBottleOCR:
         """Read both fields from one passage and retain the camera evidence behind each result."""
         if set(crops) != set(CAMERA_INSPECTION_ORDER):
             raise ValueError("Fast OCR needs front, back_left and back_right crops from one bottle.")
-        images = {camera: np.asarray(crops[camera].convert("RGB")) for camera in CAMERA_INSPECTION_ORDER}
-        proposals = self.models.detect(images)
+        images = {camera: np.asarray(crops[camera].convert("RGB"))
+                  for camera in CAMERA_INSPECTION_ORDER}
+        return self._read_images(images, boxes, self.models.detect(images), can_retry=can_retry)
+
+    def _read_images(self, images, boxes, proposals, *, can_retry=None):
         regions = []
         for camera, image in images.items():
             # The detector returns one best box per field. Preserve the benchmark batch order.

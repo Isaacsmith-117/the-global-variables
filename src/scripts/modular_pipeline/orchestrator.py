@@ -9,11 +9,11 @@ from functools import partial
 from pathlib import Path
 from time import perf_counter
 
-import cv2
 import pandas as pd
-from PIL import Image
 
 try:
+    from .selective_ocr import SelectiveBottleOCR
+    from .passage_crops import PassageFrames, TrackingCapture
     from .m1_video_parser import VideoParser, match_crossings
     from .m3_ocr import BottleOCR, load_selection, plausible_value, select_fields
     from .m2_classifier import BottleClassifier
@@ -28,6 +28,8 @@ except ImportError:
     local_dir = str(Path(__file__).resolve().parent)
     if local_dir not in sys.path:
         sys.path.insert(0, local_dir)
+    from selective_ocr import SelectiveBottleOCR
+    from passage_crops import PassageFrames, TrackingCapture
     from m1_video_parser import VideoParser, match_crossings
     from m3_ocr import BottleOCR, load_selection, plausible_value, select_fields
     from m2_classifier import BottleClassifier
@@ -56,10 +58,18 @@ DEFAULT_VIDEOS = [
 
 
 def inspect_crossings(classifier, captures, tracks, events, offsets, start, end, ocr=None,
-                      *, passages=None, include_outside=False, finalize=None, fast_ocr=None):
+                      *, passages=None, include_outside=False, finalize=None, fast_ocr=None,
+                      selective_ocr=None):
     """Inspect the same chronological crossing records that supply the overlay IDs."""
     if passages is None:
         passages = match_crossings(events, offsets)
+    fps = None
+    if selective_ocr is not None:
+        import cv2
+        fps = captures[0].get(cv2.CAP_PROP_FPS)
+        if fps <= 0:
+            raise ValueError("Selective OCR needs the recording frame rate")
+        captures = [TrackingCapture(capture) for capture in captures]
     by_track = [dict(tuple(frame_tracks.groupby("track_id"))) for frame_tracks in tracks]
     predictions = {}
     for bottle_id, passage in enumerate(passages, start=1):
@@ -86,36 +96,17 @@ def inspect_crossings(classifier, captures, tracks, events, offsets, start, end,
         elif passage.status == "ambiguous":
             result["error"] = "Camera correspondence is ambiguous; this track was kept separately."
         else:
-            crops = {}
-            boxes = {}
-            for (camera_index, track, frame_index), group in zip(observations, groups):
-                camera = VIDEO_CAMERAS[camera_index]
-                capture = captures[camera_index]
-                rows = group[group.frame == frame_index]
-                if len(rows) != 1:
-                    break
-                row = rows.iloc[0]
-                seek_ok = capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-                if not seek_ok:
-                    break
-                readable, frame = capture.read()
-                if not readable:
-                    break
-                height, width = frame.shape[:2]
-                x1, y1 = max(0, int(row.x1)), max(0, int(row.y1))
-                x2, y2 = min(width, int(row.x2)), min(height, int(row.y2))
-                if x2 <= x1 or y2 <= y1:
-                    break
-                crops[camera] = Image.fromarray(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2RGB))
-                boxes[camera] = {"frame": frame_index, "track_id": int(track), "box": [x1, y1, x2, y2]}
-
+            frames = PassageFrames(captures, groups, observations, offsets, start, end, fps)
+            crops, boxes = frames.at("middle")
             if len(crops) == len(VIDEO_CAMERAS):
                 if classifier is not None:
                     result.update(classifier.predict(crops, bottle_id))
                 else:
                     result["status"] = "NOT_CHECKED"
                 result["crops"] = boxes
-                if fast_ocr is not None:
+                if selective_ocr is not None:
+                    result.update(selective_ocr.read_passage(crops, boxes, frames))
+                elif fast_ocr is not None:
                     result.update(fast_ocr.inspect(crops, boxes, started))
                 elif ocr is not None:
                     result["ocr"] = {camera: ocr.read(image) for camera, image in crops.items()}
@@ -124,7 +115,7 @@ def inspect_crossings(classifier, captures, tracks, events, offsets, start, end,
                 result["error"] = "Could not read three usable crops."
         if finalize is not None:
             result.update(finalize(result))
-        if finalize is not None or fast_ocr is not None:
+        if finalize is not None or fast_ocr is not None or selective_ocr is not None:
             result["inspection_seconds"] = perf_counter() - started
         predictions[bottle_id] = result
     return predictions
@@ -171,9 +162,14 @@ def make_final_decision(prediction, current_year=None):
     }
 
 
+def inspection_in_clip(prediction, start, end):
+    crossing = prediction["ready_frame"]
+    return start <= crossing and prediction.get("ocr_last_frame", crossing) < end
+
+
 def inspect_counts(predictions, frame, start):
     completed = [prediction for prediction in predictions.values()
-                 if start <= prediction["ready_frame"] <= frame]
+                 if inspection_in_clip(prediction, start, frame + 1)]
     return {
         status: sum(prediction["status"] == status for prediction in completed)
         for status in ("OK", "NOK", "INCOMPLETE")
@@ -239,6 +235,8 @@ def main(argv=None):
     readers.add_argument("--ocr", action="store_true", help="Use the existing EasyOCR reader.")
     readers.add_argument("--fast-ocr", type=Path, metavar="MODEL_DIR",
                          help="Use the small PP-OCRv6 reader for tare and approval year.")
+    readers.add_argument("--selective-ocr", type=Path, metavar="MODEL_DIR",
+                         help="Read multiple views and retry unresolved markings with wider OCR or another angle.")
     parser.add_argument("--ocr-fields", type=Path)
     parser.add_argument("--ocr-selection-config", type=Path)
     parser.add_argument("--demo-dirt", action="store_true")
@@ -277,9 +275,10 @@ def main(argv=None):
         raise SystemExit("--binary-classifier requires --classifier and cannot use --demo-dirt.")
     if (args.ocr_fields or args.ocr_selection_config) and not args.ocr:
         raise SystemExit("--ocr-fields and --ocr-selection-config require --ocr.")
-    if args.fast_ocr and not args.fast_ocr.is_dir():
-        parser.error(f"Fast OCR model directory missing: {args.fast_ocr}")
-    ocr_enabled = args.ocr or args.fast_ocr is not None
+    model_dir = args.selective_ocr or args.fast_ocr
+    if model_dir and not model_dir.is_dir():
+        parser.error(f"OCR model directory missing: {model_dir}")
+    ocr_enabled = args.ocr or model_dir is not None
 
     device = select_device() if args.device == "auto" else args.device
     try:
@@ -297,10 +296,13 @@ def main(argv=None):
     if any((args.output / name).exists() for name in ("output.mp4", "predictions.json", "bottles.csv")):
         raise SystemExit("Output already exists; choose a new --output folder.")
 
-    fast_ocr = None
-    if args.fast_ocr:
+    fast_ocr = selective_ocr = None
+    if model_dir:
         try:
-            fast_ocr = TimedOCR.from_directory(args.fast_ocr)
+            if args.selective_ocr:
+                selective_ocr = SelectiveBottleOCR.from_directory(model_dir)
+            else:
+                fast_ocr = TimedOCR.from_directory(args.fast_ocr)
         except ModuleNotFoundError as error:
             if error.name != "onnxruntime":
                 raise
@@ -359,6 +361,7 @@ def main(argv=None):
             predictions = inspect_crossings(predictor, prepared["captures"], prepared["tracks"],
                                             prepared["events"], prepared["offsets"], start, end, ocr,
                                             passages=prepared["passages"], finalize=finalize, fast_ocr=fast_ocr,
+                                            selective_ocr=selective_ocr,
                                             include_outside=args.start_seconds == 0 and args.seconds is None)
         inspection_elapsed = perf_counter() - started
         print(f"Prepared {len(predictions)} bottle results.", flush=True)
@@ -367,11 +370,16 @@ def main(argv=None):
         for prediction in predictions.values():
             prediction.update(make_final_decision(prediction, args.inspection_year))
 
-    output_video, _, final_end = parser_stage.render(args.videos, prepared, predictions,
+    # The video may display the final OCR decision only after its last exposure arrives.
+    overlay = predictions
+    if selective_ocr is not None:
+        overlay = {i: dict(p, ready_frame=p.get("ocr_last_frame", p["ready_frame"]))
+                   for i, p in predictions.items() if p["crossing_in_clip"]}
+    output_video, _, final_end = parser_stage.render(args.videos, prepared, overlay,
                                                      args.output, args)
 
     for prediction in predictions.values():
-        prediction["crossing_in_clip"] = start <= prediction["ready_frame"] < final_end
+        prediction["crossing_in_clip"] = inspection_in_clip(prediction, start, final_end)
 
     summary = {
         "checkpoint": str(args.classifier) if args.classifier else None,
@@ -399,6 +407,10 @@ def main(argv=None):
     if fast_ocr is not None:
         summary.update(ocr_reader="ppocr_v6_small", ocr_model_dir=str(args.fast_ocr),
                        ocr_backend=fast_ocr.reader.models.backend, ocr_budget_seconds=fast_ocr.budget_seconds)
+    if selective_ocr is not None:
+        summary.update(ocr_reader="selective", ocr_model_dir=str(model_dir),
+                       ocr_backend=selective_ocr.field_reader.models.backend,
+                       ocr_positions=["early", "middle", "late"])
     if dino:
         summary.update(decision_source="dino_nearest_mean", dino_reference=str(args.dino_reference),
                        dino_weights=str(args.dino_weights), dino_source=str(args.dino_source),
