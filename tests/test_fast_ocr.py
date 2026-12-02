@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 from PIL import Image
 
-from src.scripts.modular_pipeline.fast_ocr import FastBottleOCR
+from src.scripts.modular_pipeline.fast_ocr import FastBottleOCR, combine_position_fields
 from src.scripts.modular_pipeline.pipeline_config import CAMERA_INSPECTION_ORDER
 
 
@@ -83,3 +83,19 @@ class FastOCRTests(unittest.TestCase):
         self.models.recognize.assert_not_called()
         with self.assertRaisesRegex(ValueError, "one bottle"):
             self.reader.read_bottle({"front": self.images["front"]})
+
+    def test_transforms_of_one_frame_count_once_and_equal_conflicts_are_withheld(self):
+        def read(value, frame):
+            observations = [dict(camera="front", frame=frame, method=method)
+                            for method in ("raw", "contrast")]
+            return {"tare_kg": dict(status="accepted", value=value,
+                                    alternatives=[dict(value=value, observations=observations)]),
+                    "approval_until_date": dict(status="missing", value=None)}
+
+        early, late = read(10.7, 10), read(10.7, 30)
+        middle = read(16.7, 20)
+        conflict = combine_position_fields({"middle": middle, "early": early})
+        self.assertEqual(conflict["tare_kg"]["status"], "ambiguous")
+        confirmed = combine_position_fields({"middle": middle, "early": early, "late": late})
+        self.assertEqual(confirmed["tare_kg"]["value"], 10.7)
+        self.assertEqual(confirmed["tare_kg"]["alternatives"][0]["exposures"], 2)

@@ -31,6 +31,8 @@ python -m src.scripts.modular_pipeline.gt_evaluate \
   --bottles "$out/bottles.csv" --ground-truth "$video/13_44_ground_truth_ai_app.xlsx" --output "$out/results.xlsx"
 ```
 
+For the improved reader, prepare the [two additional OCR models](src/scripts/modular_pipeline/README.md#selective-ocr) and replace `--fast-ocr` with `--selective-ocr` in the same command. On the 153 matched rehearsal passages, it read 115/129 known tares and 100/122 known approval years correctly. The submitted setup read 103/129 and 86/122.
+
 The run writes an annotated video, per-bottle CSV, detailed JSON and scored workbook in `$out`. The offsets and inspection year belong to this recording. To generate fresh tracks, omit `--tracks-dir` and use a new output directory.
 
 ## Expected results on the rehearsal

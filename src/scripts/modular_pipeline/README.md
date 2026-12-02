@@ -88,7 +88,24 @@ python -m src.scripts.modular_pipeline.prepare_fast_ocr_models --field-weights p
 
 The reader locates the two stamps in all three views and retries uncertain text with contrast and rotation. It combines camera readings independently for each field. ONNX Runtime selects Core ML on supported Macs and CPU elsewhere. `predictions.json` records the OCR backend, per-camera readings and field selections.
 
-Fast OCR shares a 2.85-second budget with frame retrieval and visual inspection, starting after camera matching. If the time runs out, it reports `timeout` for both fields and the DINO station sends the bottle for manual review. Models warm up before the first inspection. Time spent waiting for cameras, tracking and physical actuation is outside this budget.
+Middle-only fast OCR shares a 2.85-second budget with frame retrieval and visual inspection, starting after camera matching. If the time runs out, it reports `timeout` for both fields and the DINO station sends the bottle for manual review. Models warm up before the first inspection. Time spent waiting for cameras, tracking and physical actuation is outside this budget.
+
+## Selective OCR
+
+Start with the fast OCR bundle above. Download two small public ONNX models into the same folder. The runner checks their SHA-256 hashes on startup.
+
+```sh
+bundle=data/models/fast-ocr
+upstream=https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx
+curl -fL "$upstream/PP-OCRv5/rec/en_PP-OCRv5_rec_mobile.onnx" -o "$bundle/peer.onnx"
+curl -fL "$upstream/PP-OCRv6/det/PP-OCRv6_det_tiny.onnx" -o "$bundle/text-lines.onnx"
+```
+
+Use `--selective-ocr data/models/fast-ocr` as the OCR option in the regular inspection command. The first pass finds the marking early, at the crossing and late in each camera. It rereads alternative field boxes and checks uncertain digits with the English PP-OCRv5 reader. If a tare depends on one image and another plausible weight differs by at least 0.5 kg at the scoring precision, the station withholds it.
+
+For each remaining blank, the reader searches the wider upper bottle if the original crops yielded no plausible number. If the crops yielded a plausible number, it seeks independent support from another angle on the same track. That search uses up to one additional second of footage beyond the first pass. The crossing images still supply the visual decision.
+
+`predictions.json` records the selected fields, camera and crop evidence, the retry used for each field (`ocr_fallback`), and the last synchronized input frame (`ocr_last_frame`). The overlay and clip scorer wait for that frame. `inspection_seconds` measures processing on recorded footage, including image retrieval, visual inspection and OCR.
 
 ## Final decision
 
