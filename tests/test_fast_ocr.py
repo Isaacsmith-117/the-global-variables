@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 from PIL import Image
 
-from src.scripts.modular_pipeline.m3_ocr import BottleOCR
+from scripts.modular_pipeline.ocr.fast import FastBottleOCR
 from src.scripts.modular_pipeline.pipeline_config import CAMERA_INSPECTION_ORDER
 
 
@@ -11,7 +11,7 @@ class FastOCRTests(unittest.TestCase):
     def setUp(self):
         self.images = {c: Image.new("RGB", (32, 30)) for c in CAMERA_INSPECTION_ORDER}
         self.models = Mock()
-        self.reader = BottleOCR(self.models)
+        self.reader = FastBottleOCR(self.models)
 
     def stage(self, fields, batches):
         self.models.detect.return_value = {

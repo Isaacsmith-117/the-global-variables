@@ -3,7 +3,8 @@ import tempfile
 import unittest
 
 import pandas as pd
-from src.scripts.modular_pipeline import m3_ocr, orchestrator
+from scripts.modular_pipeline.ocr import ocr
+from src.scripts.modular_pipeline import orchestrator
 
 
 class ModularOcrLimitsTests(unittest.TestCase):
@@ -13,9 +14,9 @@ class ModularOcrLimitsTests(unittest.TestCase):
             ("approval_until_date", ["2000", "12/2040"], ["1999", "2090", "2030-02-30"]),
         ):
             for text in accepted:
-                self.assertIsNotNone(m3_ocr.parse_value(field, text))
+                self.assertIsNotNone(ocr.parse_value(field, text))
             for text in rejected:
-                self.assertIsNone(m3_ocr.parse_value(field, text))
+                self.assertIsNone(ocr.parse_value(field, text))
 
     def test_cached_acceptance_is_checked_and_csv_uses_the_recorded_year(self):
         def status(tare, year):

@@ -9,7 +9,8 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from src.scripts.modular_pipeline import m1_video_parser, orchestrator
+from scripts.modular_pipeline.video_parser import video_parser
+from src.scripts.modular_pipeline import orchestrator
 
 
 class ModularClipTests(unittest.TestCase):
@@ -19,7 +20,7 @@ class ModularClipTests(unittest.TestCase):
             weights = root / "weights.pt"
             weights.touch()
             videos = []
-            for camera in m1_video_parser.VIDEO_CAMERAS:
+            for camera in video_parser.VIDEO_CAMERAS:
                 video = root / f"{camera}.mp4"
                 video.touch()
                 videos.append(str(video))

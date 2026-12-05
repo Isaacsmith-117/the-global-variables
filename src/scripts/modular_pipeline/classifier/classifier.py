@@ -10,7 +10,7 @@ from PIL import Image, ImageOps
 import torch
 from torchvision.transforms.functional import normalize, pil_to_tensor
 
-from .pipeline_config import (
+from ..pipeline_config import (
     CAMERA_INSPECTION_ORDER, CLASSIFIER_IMAGE_SIZE,
     CLASSIFIER_NORMALIZE_MEAN, CLASSIFIER_NORMALIZE_STD,
 )
@@ -101,7 +101,7 @@ class DinoEncoder:
 
     def __init__(self, weights_path, source_dir, device="cpu"):
         if device == "auto":
-            from .m1_video_parser import select_device
+            from ..video_parser.video_parser import select_device
             device = select_device()
         self.device = device
         self.model = _load_backbone(source_dir, weights_path).to(self.device)

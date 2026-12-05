@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from src.scripts.modular_pipeline.m1_video_parser import VIDEO_CAMERAS, VideoParser, match_crossings, synchronize_crossings
+from scripts.modular_pipeline.video_parser.video_parser import VIDEO_CAMERAS, VideoParser, match_crossings, synchronize_crossings
 from src.scripts.modular_pipeline.orchestrator import inspect_crossings
 
 
@@ -75,7 +75,7 @@ class CalibratedMatchingTests(unittest.TestCase):
             cap = Mock()
             cap.get.side_effect = {cv2.CAP_PROP_FRAME_WIDTH: 100, cv2.CAP_PROP_FPS: 20,
                                    cv2.CAP_PROP_FRAME_COUNT: 300}.__getitem__
-            with patch("src.scripts.modular_pipeline.m1_video_parser.cv2.VideoCapture", return_value=cap):
+            with patch("src.scripts.modular_pipeline.video_parser.video_parser.cv2.VideoCapture", return_value=cap):
                 with self.assertRaisesRegex(SystemExit, "--camera-offsets"):
                     VideoParser().prepare(weights, videos, root, tracks_dir=root)
                 data = VideoParser().prepare(weights, videos, root, tracks_dir=root, camera_offsets=[0, 0, 0])

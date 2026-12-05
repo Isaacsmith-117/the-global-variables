@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image, ImageOps
 import torch
 
-from src.scripts.modular_pipeline import m2_classifier as dino
+from scripts.modular_pipeline.classifier import classifier as dino
 
 
 def normal_splits(group_ids):

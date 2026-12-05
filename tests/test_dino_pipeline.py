@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 from src.scripts.modular_pipeline import orchestrator
-from src.scripts.modular_pipeline.m1_video_parser import bottle_table_row
+from scripts.modular_pipeline.video_parser.video_parser import bottle_table_row
 
 
 def selected(tare=10.7, approval="2025", visual="OK"):
@@ -123,7 +123,7 @@ class DinoPipelineTests(unittest.TestCase):
                 reader = csv.DictReader(stream)
                 row, = reader
             self.assertNotIn("visual_reasons", reader.fieldnames)
-            self.assertEqual(bottle_table_row(prediction), ("-", "OK", "-", "-", "not_checked"))
+            self.assertEqual(bottle_table_row(prediction), ("-", "OK", "-", "-"))
             self.assertEqual(row["visual_status"], prediction["status"])
             self.assertEqual(row["station_action"], "")
             self.assertEqual(json.loads(row["decision_messages"]), prediction["decision_messages"])
@@ -145,22 +145,23 @@ class DinoPipelineTests(unittest.TestCase):
             with (patch("src.scripts.modular_pipeline.orchestrator.DinoBottleClassifier", return_value=classifier),
                   patch.object(orchestrator.BottleOCR, "from_directory") as reader_factory):
                 reader = reader_factory.return_value
-                reader.read_bottle.return_value = views, fields
+                reader.read_passage.return_value = {"ocr": views, "ocr_fields": fields}
+                reader.field_reader.models.backend = "cpu"
                 orchestrator.main([*args, "--output", str(target), "--ocr", str(ocr_model_dir),
                                    "--inspection-year", "2025", "--seconds", "1.8",
                                    "--camera-offsets", "0", "0", "0"])
                 reader_factory.assert_called_once_with(ocr_model_dir)
-                self.assertEqual(reader.read_bottle.call_count, 1)
+                self.assertEqual(reader.read_passage.call_count, 1)
             summary = json.loads((target / "predictions.json").read_text())
             self.assertEqual(summary["ocr_model_dir"], str(ocr_model_dir))
-            self.assertNotIn("ocr_reader", summary)
-            self.assertNotIn("ocr_budget_seconds", summary)
+            self.assertEqual(summary["ocr_reader"], "selective")
+            self.assertEqual(summary["ocr_backend"], "cpu")
             self.assertNotIn("ocr_selection", summary)
             self.assertNotIn("ocr_fields", summary)
             prediction, = summary["predictions"]
             with (target / "bottles.csv").open() as stream:
                 row, = csv.DictReader(stream)
-            self.assertEqual(bottle_table_row(prediction), ("FILL", "OK", "10.7", "2025", "accepted"))
+            self.assertEqual(bottle_table_row(prediction), ("FILL", "OK", "10.7", "2025"))
             self.assertEqual(prediction["station_action"], row["station_action"])
             self.assertEqual(json.loads(row["decision_messages"]), prediction["decision_messages"])
             self.assertTrue(prediction["inspection_complete"])

@@ -11,9 +11,10 @@ import cv2
 import pandas as pd
 from PIL import Image
 
-from .m1_video_parser import VideoParser, match_crossings
-from .m3_ocr import BottleOCR, plausible_value
-from .m2_classifier import DinoBottleClassifier
+from .video_parser.video_parser import VideoParser, match_crossings
+from .ocr.passage import PassageFrames, TrackingCapture
+from .ocr.ocr import BottleOCR, plausible_value
+from .classifier.classifier import DinoBottleClassifier
 from .pipeline_config import (
     DEFAULT_VIDEOS, DEVICE_CHOICES,
     PROJECT_ROOT, RUNS_DIR, VIDEO_CAMERAS,
@@ -41,6 +42,12 @@ def inspect_crossings(classifier, captures, tracks, events, offsets, start, end,
     """Inspect the same chronological crossing records that supply the overlay IDs."""
     if passages is None:
         passages = match_crossings(events, offsets)
+    fps = None
+    if ocr is not None:
+        fps = captures[0].get(cv2.CAP_PROP_FPS)
+        if fps <= 0:
+            raise ValueError("Selective OCR needs the recording frame rate")
+        captures = [TrackingCapture(capture) for capture in captures]
     by_track = [dict(tuple(frame_tracks.groupby("track_id"))) for frame_tracks in tracks]
     predictions = {}
     for bottle_id, passage in enumerate(passages, start=1):
@@ -67,28 +74,32 @@ def inspect_crossings(classifier, captures, tracks, events, offsets, start, end,
         elif passage.status == "ambiguous":
             result["error"] = "Camera correspondence is ambiguous; this track was kept separately."
         else:
-            crops = {}
-            boxes = {}
-            for (camera_index, track, frame_index), group in zip(observations, groups):
-                camera = VIDEO_CAMERAS[camera_index]
-                capture = captures[camera_index]
-                rows = group[group.frame == frame_index]
-                if len(rows) != 1:
-                    break
-                row = rows.iloc[0]
-                seek_ok = capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-                if not seek_ok:
-                    break
-                readable, frame = capture.read()
-                if not readable:
-                    break
-                height, width = frame.shape[:2]
-                x1, y1 = max(0, int(row.x1)), max(0, int(row.y1))
-                x2, y2 = min(width, int(row.x2)), min(height, int(row.y2))
-                if x2 <= x1 or y2 <= y1:
-                    break
-                crops[camera] = Image.fromarray(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2RGB))
-                boxes[camera] = {"frame": frame_index, "track_id": int(track), "box": [x1, y1, x2, y2]}
+            if ocr is not None:
+                passage_frames = PassageFrames(captures, groups, observations, offsets, start, end, fps)
+                crops, boxes = passage_frames.at("middle")
+            else:
+                crops = {}
+                boxes = {}
+                for (camera_index, track, frame_index), group in zip(observations, groups):
+                    camera = VIDEO_CAMERAS[camera_index]
+                    capture = captures[camera_index]
+                    rows = group[group.frame == frame_index]
+                    if len(rows) != 1:
+                        break
+                    row = rows.iloc[0]
+                    seek_ok = capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+                    if not seek_ok:
+                        break
+                    readable, frame = capture.read()
+                    if not readable:
+                        break
+                    height, width = frame.shape[:2]
+                    x1, y1 = max(0, int(row.x1)), max(0, int(row.y1))
+                    x2, y2 = min(width, int(row.x2)), min(height, int(row.y2))
+                    if x2 <= x1 or y2 <= y1:
+                        break
+                    crops[camera] = Image.fromarray(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2RGB))
+                    boxes[camera] = {"frame": frame_index, "track_id": int(track), "box": [x1, y1, x2, y2]}
 
             if len(crops) == len(VIDEO_CAMERAS):
                 if classifier is not None:
@@ -97,7 +108,7 @@ def inspect_crossings(classifier, captures, tracks, events, offsets, start, end,
                     result["status"] = "NOT_CHECKED"
                 result["crops"] = boxes
                 if ocr is not None:
-                    result["ocr"], result["ocr_fields"] = ocr.read_bottle(crops, boxes)
+                    result.update(ocr.read_passage(crops, boxes, passage_frames))
             else:
                 result["error"] = "Could not read three usable crops."
         if finalize is not None:
@@ -185,6 +196,12 @@ def inspect_counts(predictions, frame, start):
         status: sum(prediction["status"] == status for prediction in completed)
         for status in ("OK", "NOK", "INCOMPLETE")
     }
+
+
+def inspection_in_clip(prediction, start, end):
+    """Require the crossing and final OCR exposure to be inside the written clip."""
+    crossing = prediction["ready_frame"]
+    return start <= crossing < end and prediction.get("ocr_last_frame", crossing) < end
 
 
 def export_bottle_csv(output, predictions, *, dino=False):
@@ -324,11 +341,15 @@ def main(argv=None):
             prediction.update(make_final_decision(prediction, args.inspection_year,
                                                   ocr_enabled=ocr_enabled))
 
-    output_video, _, final_end = parser_stage.render(args.videos, prepared, predictions,
-                                                     args.output, args)
+    overlay = predictions
+    if ocr is not None:
+        overlay = {bottle_id: dict(prediction,
+                                   ready_frame=prediction.get("ocr_last_frame", prediction["ready_frame"]))
+                   for bottle_id, prediction in predictions.items() if prediction["crossing_in_clip"]}
+    output_video, _, final_end = parser_stage.render(args.videos, prepared, overlay, args.output, args)
 
     for prediction in predictions.values():
-        prediction["crossing_in_clip"] = start <= prediction["ready_frame"] < final_end
+        prediction["crossing_in_clip"] = inspection_in_clip(prediction, start, final_end)
 
     summary = {
         "decision_source": "dino_nearest_mean" if dino else None,
@@ -341,7 +362,9 @@ def main(argv=None):
         "mode": "modular three-module pipeline",
     }
     if ocr is not None:
-        summary["ocr_model_dir"] = str(args.ocr)
+        summary.update(ocr_reader="selective", ocr_model_dir=str(args.ocr),
+                       ocr_backend=ocr.field_reader.models.backend,
+                       ocr_positions=["early", "middle", "late"])
     if dino:
         summary.update(dino_reference=str(args.dino_reference),
                        dino_weights=str(args.dino_weights), dino_source=str(args.dino_source),

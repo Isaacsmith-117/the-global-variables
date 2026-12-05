@@ -11,7 +11,7 @@ from ultralytics import YOLO
 
 import torch
 
-from .pipeline_config import (
+from ..pipeline_config import (
     COLORS, GREY, IMAGE_SIZE, LINE_FRAC, MAX_CROSSING_SPREAD_FRAMES,
     MIN_MOVE_FRAC, MIN_TRACK_FRAMES, TILE_WIDTH, TRACK_CONFIDENCE, TRACKER, VIDEO_CAMERAS,
 )
@@ -147,12 +147,39 @@ def draw_tag(frame, lines, x, y, color):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
 
 
-def ocr_label(reading):
-    if reading is None:
-        return "OCR: unavailable"
-    fields = [f"{name}: {'?' if field['value'] is None else field['value']}"
-              for name, field in reading["fields"].items()]
-    return "OCR | " + (" | ".join(fields) or "no fields")
+def decision_card_content(prediction):
+    """Return card labels and BGR colors from the final station evidence."""
+    green = (60, 220, 70)
+    red = (70, 70, 255)
+    orange = (0, 165, 255)
+    decision = prediction.get("station_action") or prediction.get("final_status", "INCOMPLETE")
+    decision = {"OK": "FILL", "NOK": "PUSH", "NOT_CHECKED": "INCOMPLETE"}.get(decision, decision)
+    decision_color = {"FILL": green, "PUSH": red, "INCOMPLETE": orange}.get(decision, orange)
+
+    visual = prediction.get("visual_status", prediction.get("status"))
+    visual = visual if visual in ("OK", "NOK") else "?"
+    tare_field = prediction.get("ocr_fields", {}).get("tare_kg", {})
+    tare_status = prediction.get("tare_status", tare_field.get("status"))
+    tare_value = prediction.get("tare_kg", tare_field.get("value"))
+    tare = f"{tare_value:g} kg" if tare_status == "accepted" and tare_value is not None else "?"
+
+    year_field = prediction.get("ocr_fields", {}).get("approval_until_date", {})
+    year_status = prediction.get("approval_status", year_field.get("status"))
+    year_value = prediction.get("approval_until_year")
+    if year_value is None and year_status == "accepted":
+        try:
+            year_value = int(str(year_field["value"])[:4])
+        except (KeyError, TypeError, ValueError):
+            year_value = None
+    year = str(year_value) if year_status == "accepted" and year_value is not None else "?"
+    year_color = green if year != "?" and prediction.get("approval_valid") is True else red
+
+    return (
+        (str(decision), decision_color),
+        (f"Visual: {visual}", green if visual == "OK" else red),
+        (f"Tare: {tare}", green if tare != "?" else red),
+        (f"Year: {year}", year_color),
+    )
 
 
 def bottle_table_row(prediction):
@@ -161,15 +188,12 @@ def bottle_table_row(prediction):
         tare_value = prediction["tare_kg"]
         tare = f"{tare_value:g}" if tare_value is not None else "-"
         year = str(prediction["approval_until_year"] or "-")
-        statuses = (prediction["tare_status"], prediction["approval_status"])
-        ocr_status = statuses[0] if statuses[0] == statuses[1] else "review"
-        return prediction["station_action"] or "-", prediction["visual_status"], tare, year, ocr_status
+        return prediction["station_action"] or "-", prediction["visual_status"], tare, year
     final_status = prediction.get("final_status", prediction.get("status", "INCOMPLETE"))
     visual_status = prediction.get("status", "INCOMPLETE")
 
     tare_field = prediction.get("ocr_fields", {}).get("tare_kg", {})
     tare_value = tare_field.get("value") if tare_field.get("status") == "accepted" else None
-    tare_status = tare_field.get("status", "not_checked")
     tare = f"{tare_value:g}" if isinstance(tare_value, (int, float)) else "-"
 
     approval_field = prediction.get("ocr_fields", {}).get("approval_until_date", {})
@@ -180,15 +204,6 @@ def bottle_table_row(prediction):
     except (TypeError, ValueError):
         year = "-"
 
-    if tare_status == "accepted" and approval_status == "accepted":
-        ocr_status = "accepted"
-    elif tare_status == "missing" or approval_status == "missing":
-        ocr_status = "missing"
-    elif tare_status == "not_checked" and approval_status == "not_checked":
-        ocr_status = "not_checked"
-    else:
-        ocr_status = "review"
-
     short_status = {
         "NOT_CHECKED": "UNCHECKED",
         "INCOMPLETE": "INCOMPLETE",
@@ -197,7 +212,41 @@ def bottle_table_row(prediction):
         "NOT_CHECKED": "UNCHECKED",
     }.get(visual_status, visual_status)
 
-    return short_status, visual_status, tare, year, ocr_status
+    return short_status, visual_status, tare, year
+
+
+def schedule_decision_cards(predictions, fps, start, end, duration_seconds=2.0):
+    """Schedule each decision after its evidence frame; later cards can replace earlier ones."""
+    duration = max(1, round(fps * duration_seconds))
+    cards = []
+    ordered = sorted(predictions.values(), key=lambda p: p.get("ready_frame", start))
+    for prediction in ordered:
+        card_start = max(start, prediction.get("ready_frame", start))
+        if card_start >= end:
+            continue
+        card_end = min(end, card_start + duration)
+        cards.append((card_start, card_end, prediction))
+    return cards
+
+
+def draw_decision_card(frame, prediction):
+    """Draw the opaque centered station decision card over the rendered video."""
+    width, height = 300, 210
+    x = (frame.shape[1] - width) // 2
+    y = (frame.shape[0] - height) // 2
+    cv2.rectangle(frame, (x, y), (x + width, y + height), (16, 16, 16), -1)
+    cv2.rectangle(frame, (x, y), (x + width, y + height), (75, 75, 75), 1)
+
+    content = decision_card_content(prediction)
+    title, title_color = content[0]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (text_width, _), _ = cv2.getTextSize(title, font, 0.9, 2)
+    cv2.putText(frame, title, (x + (width - text_width) // 2, y + 48),
+                font, 0.9, title_color, 2, cv2.LINE_AA)
+    for index, (text, color) in enumerate(content[1:]):
+        (text_width, _), _ = cv2.getTextSize(text, font, 0.75, 2)
+        cv2.putText(frame, text, (x + (width - text_width) // 2, y + 98 + index * 38),
+                    font, 0.75, color, 2, cv2.LINE_AA)
 
 
 def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=None):
@@ -219,7 +268,7 @@ def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=N
     header_y = table_top + 25
     decision_heading = "ACTION" if "station_action" in completed[0] else "FINAL"
     columns = ((20, "ID"), (55, decision_heading), (175, "VISUAL"),
-               (350, "TARE"), (420, "YEAR"), (495, "OCR"))
+               (350, "TARE"), (420, "YEAR"))
     for x, label in columns:
         cv2.putText(panel, label, (x, header_y), cv2.FONT_HERSHEY_SIMPLEX,
                     0.45, (180, 180, 180), 1, cv2.LINE_AA)
@@ -231,7 +280,7 @@ def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=N
 
     for index, prediction in enumerate(completed[:max_rows]):
         y = first_row_y + index * row_height
-        final_status, visual, tare, year, ocr_status = bottle_table_row(prediction)
+        final_status, visual, tare, year = bottle_table_row(prediction)
         latest = prediction.get("ready_frame") == latest_ready
 
         if latest:
@@ -254,8 +303,6 @@ def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=N
         cv2.putText(panel, f"{tare} kg" if tare != "-" else "-", (350, y),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
         cv2.putText(panel, year, (420, y),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
-        cv2.putText(panel, ocr_status, (495, y),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
 
 
@@ -358,6 +405,9 @@ class VideoParser:
 
         seen = set()
         dino = bool(getattr(args, "dino_reference", None))
+        decision_cards = schedule_decision_cards(predictions, fps, start, end)
+        next_card = 0
+        active_card = None
         for synchronized_frame in range(start, end):
             tiles = []
             for camera_index, capture in enumerate(captures):
@@ -388,13 +438,7 @@ class VideoParser:
                         status = prediction["status"] if ready else "Inspecting"
                         color = {"OK": (60, 220, 70), "NOK": (70, 70, 255),
                                  "INCOMPLETE": (0, 200, 255)}.get(status, GREY)
-                        lines = [f"ID {bottle_id} | Visual: {status}"]
-                        if ready:
-                            lines.append(f"Station: {prediction['station_action'] or 'visual only'}")
-                            lines.extend(prediction["decision_messages"])
-                    if args.ocr:
-                        reading = {"fields": prediction.get("ocr_fields", {})} if ready else None
-                        lines.append(ocr_label(reading) if ready else "OCR: waiting for views")
+                    lines = [f"ID {bottle_id} {row.conf:.2f}"]
                     x1, y1, x2, y2 = int(row.x1 * sx), int(row.y1 * sy), int(row.x2 * sx), int(row.y2 * sy)
                     cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
                     draw_tag(frame, lines, x1, y1, color)
@@ -407,10 +451,6 @@ class VideoParser:
             if dino:
                 completed = [prediction for prediction in predictions.values()
                              if start <= prediction["ready_frame"] <= synchronized_frame]
-                panel_lines += [f"Visual checked: {sum(p['status'] in ('OK', 'NOK') for p in completed)}   "
-                                f"OK: {sum(p['status'] == 'OK' for p in completed)}   "
-                                f"NOK: {sum(p['status'] == 'NOK' for p in completed)}",
-                                f"Incomplete: {sum(p['status'] == 'INCOMPLETE' for p in completed)}"]
                 actions = [p["station_action"] for p in completed]
                 panel_lines.append(f"Station: PUSH {actions.count('PUSH')}   FILL {actions.count('FILL')}"
                                    f"   Visual only {actions.count(None)}")
@@ -444,6 +484,11 @@ class VideoParser:
             draw_bottle_table(panel, table_predictions, synchronized_frame, start, table_top)
 
             grid = np.vstack([np.hstack(tiles[:2]), np.hstack([tiles[2], panel])])
+            while next_card < len(decision_cards) and decision_cards[next_card][0] <= synchronized_frame:
+                active_card = decision_cards[next_card]
+                next_card += 1
+            if active_card is not None and synchronized_frame < active_card[1]:
+                draw_decision_card(grid, active_card[2])
             writer.write(grid)
             if (synchronized_frame - start + 1) % 230 == 0:
                 print(f"Rendered {synchronized_frame - start + 1}/{end - start} frames", flush=True)

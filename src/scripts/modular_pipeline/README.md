@@ -4,10 +4,10 @@ This folder contains the modular three-camera GASS pipeline. Run it from the rep
 
 ## Files
 
-- `m1_video_parser.py`: YOLO/ByteTrack tracking, crossing detection, global bottle matching, RGB crop extraction and `output.mp4` rendering.
-- `m2_classifier.py`: optional DINOv2-based visual classification and three-view voting.
-- `m3_ocr.py`: optional PP-OCRv6 field reading, retry handling and three-camera tare/year voting.
-- `orchestrator.py`: runs the three modules, combines their evidence, makes the final bottle decision and exports reports.
+- `video_parser/video_parser.py`: YOLO/ByteTrack tracking, crossing detection, global bottle matching, and video rendering.
+- `classifier/classifier.py`: optional DINOv2-based visual classification and three-view voting.
+- `ocr/`: selective OCR model inference, field voting, passage crops, and bounded retry strategies.
+- `orchestrator.py`: connects the modules, makes the final bottle decision and exports reports.
 - `pipeline_config.py`: camera, tracker, crop, rendering and OCR configuration.
 
 ## Run
@@ -35,11 +35,11 @@ With `--seconds` alone, tracking uses a prefix starting at frame zero, and the t
 
 Without `--camera-offsets`, the pipeline infers camera delays from the ordered crossing sequences. This requires all cameras to have the same number of crossings and the sequences to match unambiguously; otherwise it stops and asks for measured offsets. DINO uses this same inference path and does not require explicit offsets. If inference fails or is wrong, provide `--camera-offsets BACK_LEFT BACK_RIGHT FRONT`: these are source-frame offsets relative to back-left (which must be `0`), in video argument order. With explicit offsets, matching uses the full track files and `--start-seconds` / `--seconds` select the output clip. Each camera crossing belongs to at most one matched bottle. Missing views and ambiguous matches are recorded as incomplete; unresolved observations cannot be counted as distinct physical bottles.
 
-## OCR
+## Selective OCR
 
-OCR is optional. Pass `--ocr path/to/fast-ocr` to load the prepared model bundle, which contains the field detector and PP-OCRv6 recognizer. The reader locates tare/date fields in all three matched camera crops, reads the regions, and retries uncertain values with contrast and rotation. It combines independent camera readings for each field. Tare values must be 5–25 kg and approval years 2000–2040. A missing `--ocr` means no OCR inference; with DINO enabled, visual OK alone leaves the station action empty rather than authorizing FILL.
+OCR is optional and has one mode: pass `--ocr path/to/fast-ocr` to enable the selective reader. The base model bundle contains the field detector and PP-OCRv6 recognizer. Add the pinned `peer.onnx` and `text-lines.onnx` models shown below; startup verifies their SHA-256 hashes. The reader checks early, crossing and late views, rereads alternative field boxes, then uses a wider text-line search for unresolved markings or another tracked camera angle when a plausible reading needs independent support. Conflicting tare values are withheld. Tare values must be 5–25 kg and approval dates must fall in 2000–2040. Without `--ocr`, no OCR inference runs; with DINO enabled, visual OK alone does not authorize FILL.
 
-The OCR call runs synchronously without a per-bottle deadline. `inspection_seconds` reports the elapsed time for crop retrieval, classification, OCR and the final decision; it is a measurement, not a timeout. Install all project dependencies from `requirements.txt`.
+The reader may inspect up to one additional second of tracked footage for angle confirmation. `predictions.json` records its field evidence, fallback route, inspected frames and last OCR frame. The decision card appears at the top center once that last frame is reached and stays for two seconds; a newer card replaces it if their display periods overlap. `crossing_in_clip` is false when the crossing or final OCR exposure falls outside the written clip. `inspection_seconds` measures crop retrieval, classification, OCR and the final decision; it is not a timeout. Install the project and OCR dependencies from `requirements.txt` and `requirements-ocr-fast.txt`.
 
 ## DINO visual classifier
 
@@ -68,7 +68,7 @@ Per-bottle `inspection_seconds` starts after matching, just before the runner se
 The same optional OCR flag works with DINO or without a visual classifier. For DINO station decisions, also pass `--inspection-year YYYY`. Users can prepare the bundle once, then pass its directory to `--ocr`.
 
 ```sh
-python -m pip install -r requirements.txt
+python -m pip install -r requirements.txt -r requirements-ocr-fast.txt
 python -m src.scripts.modular_pipeline.orchestrator --videos back_left.mp4 back_right.mp4 front.mp4 --ocr src/models/fast-ocr --output src/runs/ocr --no-display
 ```
 
@@ -78,7 +78,16 @@ To build the folder once, use the team's November 19 YOLOv8n **OCR field detecto
 python -m src.scripts.helpers.prepare_fast_ocr_models --field-weights path/to/ocr-field/weights/best.pt --recognizer path/to/PP-OCRv6_rec_small.onnx --output src/models/fast-ocr
 ```
 
-The reader locates the two stamps in all three views and retries uncertain text with contrast and rotation. It combines camera readings independently for each field. ONNX Runtime selects Core ML on supported Macs and CPU elsewhere. Models warm up before inspection begins. The JSON output includes per-camera readings, field selections and the OCR bundle path.
+Download the two pinned retry models into that bundle:
+
+```powershell
+$bundle = "src/models/fast-ocr"
+$upstream = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx"
+curl.exe -fL "$upstream/PP-OCRv5/rec/en_PP-OCRv5_rec_mobile.onnx" -o "$bundle/peer.onnx"
+curl.exe -fL "$upstream/PP-OCRv6/det/PP-OCRv6_det_tiny.onnx" -o "$bundle/text-lines.onnx"
+```
+
+ONNX Runtime selects Core ML on supported Macs and CPU elsewhere. Models warm up before inspection begins. Keep model assets and recorded footage outside Git.
 
 ## Final decision
 
@@ -102,7 +111,7 @@ The base CSV columns are `bottle_id`, `status`, `visual_status`, `tare_kg`, `tar
 
 Run the modules from the repository root with package-style commands such as `python -m src.scripts.modular_pipeline.orchestrator`.
 
-The output panel also contains a growing `BOTTLE INSPECTIONS (newest first)` table. It appears when each matched bottle becomes ready and shows final status, visual status, tare, approval year and OCR state. The newest row has a highlighted background and yellow left marker. `NOT_CHECKED` is displayed as `UNCHECKED` to keep table columns separated.
+The output panel also contains a growing `BOTTLE INSPECTIONS (newest first)` table. It appears when each matched bottle becomes ready and shows final status, visual status, tare and approval year. The newest row has a highlighted background and yellow left marker. `NOT_CHECKED` is displayed as `UNCHECKED` to keep table columns separated. The info panel shows station action totals above the table.
 
 ## Ground-truth evaluation
 
