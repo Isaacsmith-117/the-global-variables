@@ -116,7 +116,7 @@ The exporter matches unique sequences across the workbook first, then unique bot
 
 The lecturer’s `classification` describes visible condition, `year` records approval and `tarra` records the tare read from video. `Primagaz_status` records the operator’s selection. `Pr_Tare_KG` and `Pr_tare_gram` come from the filling carousel.
 
-The workbook opens on **Metrics** and keeps a compact summary: the first three rows are the Workshop 8 scores, followed by station-action counts and separate Primagaz and lecturer push-catch ratios.
+The workbook opens on **Metrics** and keeps a compact summary: the first three rows are the Workshop 8 scores, followed by station-action counts and ratios for Primagaz pushes, lecturer-classified pushes, correctly identified tares, and correctly identified approval years.
 
 | Metric | Calculation |
 | --- | --- |
@@ -128,6 +128,8 @@ The workbook opens on **Metrics** and keeps a compact summary: the first three r
 | Bottles predicted INCOMPLETE | Count of eligible matched, in-clip passages whose final predicted `status` is INCOMPLETE. This may overlap with PUSH because the station can PUSH an incomplete inspection for manual review. |
 | Primagaz pushes caught | `operator NOK` passages for which the station chose PUSH / all operator NOK passages among eligible matched, in-clip bottles. Displayed as `caught / total`, for example `12 / 18`. |
 | Lecturer pushes caught | Ground-truth `classification=NOK` passages for which the station chose PUSH / all `classification=NOK` passages among eligible matched, in-clip bottles. Displayed as `caught / total`. |
+| Tares correctly identified | Exact matches between accepted predicted tare and lecturer `tarra`, after truncating each to one decimal place in kilograms. Only eligible matched, in-clip rows with valid values on both sides count toward the total. |
+| Approval years correctly identified | Exact matches between accepted predicted `approval_until_year` and lecturer `year`. Only eligible matched, in-clip rows with valid four-digit years on both sides count toward the total. |
 
 The scorer uses synchronized passages inside the recorded clip. A partial camera crossing or a prediction prepared outside the clip contributes no station decision or tare error. A bottle pushed because OCR failed still counts as a PUSH. When the CSV includes `tare_status`, only `accepted` readings contribute a tare value. Older exports without these metadata columns use the evidence available. The safety percentage always uses the full count of presented reference bottles.
 

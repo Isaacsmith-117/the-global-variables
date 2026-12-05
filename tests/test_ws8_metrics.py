@@ -32,7 +32,8 @@ class WorkshopMetricsTests(unittest.TestCase):
                     ["Observed dangerous fills (%)", "PUSH F3", "Tare RMSE (g)",
                      "Bottles predicted FILL", "Bottles predicted PUSH",
                      "Bottles predicted INCOMPLETE", "Primagaz pushes caught",
-                     "Lecturer pushes caught"],
+                     "Lecturer pushes caught", "Tares correctly identified",
+                     "Approval years correctly identified"],
                 )
                 self.assertEqual(sheet["A2"].value, "Observed dangerous fills (%)")
                 if isinstance(sheet["B2"].value, (int, float)):
@@ -97,6 +98,30 @@ class WorkshopMetricsTests(unittest.TestCase):
         self.assertEqual(scores["Primagaz pushes caught"], "2 / 3")
         self.assertEqual(scores["Lecturer pushes caught"], "1 / 2")
 
+    def test_tare_and_approval_year_accuracy_use_available_normalized_pairs(self):
+        reference = pd.DataFrame([
+            (1, 10.6, 2036),
+            (2, 15.0, 2026),
+            (3, 15.6, None),
+            (4, "?", 2029),
+            (5, 10.8, 2032),
+        ], columns=["id", "tarra", "year"])
+        predictions = pd.DataFrame([
+            (1, 10.68, "accepted", 2036.0, "accepted"),
+            (2, 15.09, "accepted", 2027, "accepted"),
+            (3, 15.68, "accepted", 2029, "accepted"),
+            (4, 17.0, "accepted", 2029, "accepted"),
+            (5, 10.7, "accepted", 2032, "accepted"),
+        ], columns=["bottle_id", "tare_kg", "tare_status",
+                    "approval_until_year", "approval_status"])
+        predictions["matching_status"] = "matched"
+        predictions["crossing_in_clip"] = True
+
+        scores, _ = self.export(reference, predictions)
+
+        self.assertEqual(scores["Tares correctly identified"], "3 / 4")
+        self.assertEqual(scores["Approval years correctly identified"], "3 / 4")
+
     def test_absent_or_invalid_action_does_not_inherit_visual_status(self):
         reference = pd.DataFrame([{"id": 1, "tarra": 10, "Primagaz_status": "NOK"}])
         for action in ({}, {"station_action": None}, {"station_action": "UNKNOWN"}):
@@ -108,6 +133,8 @@ class WorkshopMetricsTests(unittest.TestCase):
                 self.assertEqual(scores["PUSH F3"], "N/A")
                 self.assertEqual(scores["Tare RMSE (g)"], 1000)
                 self.assertEqual(scores["Lecturer pushes caught"], "0 / 0")
+                self.assertEqual(scores["Tares correctly identified"], "0 / 1")
+                self.assertEqual(scores["Approval years correctly identified"], "0 / 0")
 
     def test_unreadable_lecturer_tare_and_empty_predictions(self):
         reference = pd.DataFrame([{"id": 1, "tarra": "10.0?", "Pr_Tare_KG": 9.0,

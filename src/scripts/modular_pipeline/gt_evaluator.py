@@ -36,6 +36,15 @@ def _tenths_of_kg(tare):
     return int(tare * 10)
 
 
+def _approval_year(value):
+    text = str(value).strip()
+    match = re.fullmatch(r"(20\d{2})(?:\.0+)?", text)
+    if match is None:
+        return None
+    year = int(match[1])
+    return year if 2000 <= year <= 2040 else None
+
+
 def _workbook_tare_kg(value):
     tare = _decimal_kg(value)
     if tare is not None:
@@ -94,6 +103,32 @@ def score_ws8(rows):
         tare_read &= status.isin(["accepted"])
     predicted = rows.get("tare_kg_prediction", missing).where(tare_read).map(_tare_kg)
     reference = rows.get("tarra", missing).map(_tare_kg)
+    normalized_predicted_tare = predicted.map(
+        lambda value: _tenths_of_kg(value) if value is not None else None
+    )
+    normalized_reference_tare = reference.map(
+        lambda value: _tenths_of_kg(value) if value is not None else None
+    )
+    tare_pairs = pd.DataFrame({
+        "prediction": normalized_predicted_tare,
+        "reference": normalized_reference_tare,
+    }).dropna()
+    correct_tares = int(tare_pairs["prediction"].eq(tare_pairs["reference"]).sum())
+
+    approval_read = eligible.copy()
+    if "approval_status_prediction" in rows:
+        status = rows["approval_status_prediction"].astype("string").str.strip().str.lower()
+        approval_read &= status.isin(["accepted"])
+    predicted_year = rows.get("approval_until_year_prediction", missing).where(approval_read)
+    reference_year = rows.get("year", missing)
+    normalized_predicted_year = predicted_year.map(_approval_year)
+    normalized_reference_year = reference_year.map(_approval_year)
+    year_pairs = pd.DataFrame({
+        "prediction": normalized_predicted_year,
+        "reference": normalized_reference_year,
+    }).dropna()
+    correct_years = int(year_pairs["prediction"].eq(year_pairs["reference"]).sum())
+
     pairs = pd.DataFrame({"ai": predicted, "lecturer": reference}).dropna()
     # Use decimal kilograms for the safety threshold and the full-precision baseline.
     errors = ((pairs["ai"] - pairs["lecturer"]) * 1000).astype(float).reindex(rows.index)
@@ -129,6 +164,10 @@ def score_ws8(rows):
          "Station PUSHes / Primagaz NOK decisions among eligible matched, in-clip bottles."),
         ("Lecturer pushes caught", f"{lecturer_pushes_caught} / {matched_lecturer_pushes}",
          "Station PUSHes / lecturer classification NOK decisions among eligible matched, in-clip bottles."),
+        ("Tares correctly identified", f"{correct_tares} / {len(tare_pairs)}",
+         "Exact matches after truncating accepted prediction and lecturer tare values to 0.1 kg; denominator includes only valid, available pairs."),
+        ("Approval years correctly identified", f"{correct_years} / {len(year_pairs)}",
+         "Exact matches of accepted, valid four-digit prediction and lecturer years; denominator includes only available pairs."),
     ]
     for column in TARE_KG_COLUMNS:
         if column in result:
