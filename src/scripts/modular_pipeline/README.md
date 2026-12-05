@@ -129,7 +129,7 @@ The base CSV columns are `bottle_id`, `status`, `visual_status`, `visual_reasons
 
 No `__init__.py` or `__main__.py` is required. Direct execution adds this folder temporarily to `sys.path`; package-style execution uses relative imports.
 
-The output panel also contains a growing `BOTTLE INSPECTIONS (newest first)` table. It appears when each matched bottle becomes ready and shows final status, visual status/reasons, tare, approval year and OCR state. The newest row has a highlighted background and yellow left marker. Long visual reasons are shortened with `...`, and `NOT_CHECKED` is displayed as `UNCHECKED` to keep table columns separated.
+The output panel contains a growing `BOTTLE INSPECTIONS (newest first)` table with the action or final status, visual status/reasons, tare and approval year. The newest row has a highlighted background and yellow left marker. A centered card shows the latest completed bottle and its decision messages until the next result. Cylinder boxes and action text are green for `FILL`, red for `PUSH`, and grey when no station action is available. Long visual reasons in the table are shortened with `...`, and `NOT_CHECKED` is displayed as `UNCHECKED`.
 
 ## Ground-truth evaluation
 
