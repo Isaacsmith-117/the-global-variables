@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock
 
-from src.scripts.modular_pipeline.selective_ocr import SelectiveBottleOCR
+from src.scripts.modular_pipeline.ocr.reader import SelectiveBottleOCR
 
 
 class SelectiveOCRTests(unittest.TestCase):

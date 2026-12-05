@@ -3,43 +3,20 @@ import tempfile
 import unittest
 
 import pandas as pd
-from src.scripts import ocr_selection
-from src.scripts.modular_pipeline import m3_ocr, orchestrator
+from src.scripts.modular_pipeline.ocr import ocr
+from src.scripts.modular_pipeline import orchestrator
 
 
 class ModularOcrLimitsTests(unittest.TestCase):
     def test_readers_share_the_recording_ranges(self):
-        for reader in (ocr_selection, m3_ocr):
-            for field, accepted, rejected in (
-                ("tare_kg", ["5", "10.8", "25"], ["4.99", "25.01", "49.0"]),
-                ("approval_until_date", ["2000", "12/2040"], ["1999", "2090", "2030-02-30"]),
-            ):
-                for text in accepted:
-                    self.assertIsNotNone(reader.parse_value(field, text))
-                for text in rejected:
-                    self.assertIsNone(reader.parse_value(field, text))
-
-    def test_invalid_stored_candidate_cannot_win_and_remains_in_evidence(self):
-        limits = {"min_field_confidence": 0.5, "min_ocr_confidence": 0.5, "min_margin": 0.1}
-        config = {"alpha": 0.5, "fields": {"tare_kg": limits, "approval_until_date": limits}}
-
-        def candidate(field, value, confidence):
-            return {"field": field, "value": value, "text": str(value),
-                    "field_confidence": confidence, "ocr_confidence": confidence}
-
-        candidates = [candidate("tare_kg", 49.0, 0.99),
-                      candidate("approval_until_date", "2030", 0.95)]
-        for expected, rival in ((None, []), (10.8, [candidate("tare_kg", 10.8, 0.8)])):
-            views = {"front": {"candidates": candidates + rival}}
-            fields = m3_ocr.select_fields(views, config)
-            self.assertEqual(fields, ocr_selection.select_fields(views, config))
-            self.assertEqual(fields["tare_kg"]["value"], expected)
-            invalid = next(row for row in fields["tare_kg"]["alternatives"] if row["value"] == 49.0)
-            self.assertFalse(invalid["qualified"])
-            self.assertEqual(invalid["rejection_reason"], "out_of_range")
-            self.assertEqual(invalid["observations"][0]["text"], "49.0")
-            decision = orchestrator.make_final_decision({"status": "OK", "ocr_fields": fields}, 2025)
-            self.assertEqual(decision["final_status"], "INCOMPLETE" if expected is None else "OK")
+        for field, accepted, rejected in (
+            ("tare_kg", ["5", "10.8", "25"], ["4.99", "25.01", "49.0"]),
+            ("approval_until_date", ["2000", "12/2040"], ["1999", "2090", "2030-02-30"]),
+        ):
+            for text in accepted:
+                self.assertIsNotNone(ocr.parse_value(field, text))
+            for text in rejected:
+                self.assertIsNone(ocr.parse_value(field, text))
 
     def test_cached_acceptance_is_checked_and_csv_uses_the_recorded_year(self):
         def status(tare, year):

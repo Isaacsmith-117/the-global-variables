@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from src.scripts.modular_pipeline.angle_ocr import _confirm, read_angles
+from src.scripts.modular_pipeline.ocr.angles import _confirm, read_angles
 
 
 def reading(camera, frame, value, *, fresh=True):

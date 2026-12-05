@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 from PIL import Image
 
-from src.scripts.modular_pipeline.cautious_ocr import CautiousBottleOCR, _select_fields
+from src.scripts.modular_pipeline.ocr.cautious import CautiousBottleOCR, _select_fields
 from src.scripts.modular_pipeline.pipeline_config import CAMERA_INSPECTION_ORDER
 
 

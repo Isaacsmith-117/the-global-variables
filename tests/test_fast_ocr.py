@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 from PIL import Image
 
-from src.scripts.modular_pipeline.fast_ocr import FastBottleOCR, combine_position_fields
+from src.scripts.modular_pipeline.ocr.fast import FastBottleOCR, combine_position_fields
 from src.scripts.modular_pipeline.pipeline_config import CAMERA_INSPECTION_ORDER
 
 
@@ -47,26 +47,32 @@ class FastOCRTests(unittest.TestCase):
     def test_one_weak_year_is_withheld_and_conflicting_tares_are_ambiguous(self):
         self.stage([["tare_kg", "approval_until_date"], ["tare_kg"], []], [
             [("10.7", .9), ("2027", .8), ("12.5", .9)],
+            [("", 0.), ("", 0.)],
+            [("", 0.)] * 4,
         ])
-        _, fields = self.reader.read_bottle(self.images, can_retry=lambda: False)
+        _, fields = self.reader.read_bottle(self.images)
         self.assertEqual(fields["approval_until_date"]["status"], "low_confidence")
         self.assertEqual(fields["tare_kg"]["status"], "ambiguous")
         self.assertIsNone(fields["tare_kg"]["value"])
-        self.models.recognize.assert_called_once()
+        self.assertEqual(self.models.recognize.call_count, 3)
 
     def test_reject_out_of_range_net_and_multiple_values_and_never_invent_a_decimal(self):
         self.stage([["tare_kg", "approval_until_date"] for _ in self.images], [
             [("NET12.5KG", .99), ("2041", .99), ("10.5/12.5", .99), ("UN2036", .99),
              ("107", .99), ("1999", .99)],
+            [("", 0.)] * 6,
+            [("", 0.)] * 6,
         ])
-        _, fields = self.reader.read_bottle(self.images, can_retry=lambda: False)
+        _, fields = self.reader.read_bottle(self.images)
         self.assertEqual([f["status"] for f in fields.values()], ["missing", "missing"])
 
     def test_net_suffix_and_invalid_calendar_dates_do_not_authorize_filling(self):
         self.stage([["tare_kg", "approval_until_date"], ["approval_until_date"], []], [
-            [("13.4 KG NETTO", .97), ("2033-02-29", .99), ("03/04/2025", .95)]
+            [("13.4 KG NETTO", .97), ("2033-02-29", .99), ("03/04/2025", .95)],
+            [("", 0.)] * 3,
+            [("", 0.)] * 2,
         ])
-        _, fields = self.reader.read_bottle(self.images, can_retry=lambda: False)
+        _, fields = self.reader.read_bottle(self.images)
         self.assertTrue(all(f["value"] is None for f in fields.values()))
 
         self.stage([["tare_kg", "approval_until_date"], [], []], [

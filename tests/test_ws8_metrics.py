@@ -6,7 +6,7 @@ from pathlib import Path
 import pandas as pd
 from openpyxl import load_workbook
 
-from src.scripts.modular_pipeline import gt_evaluate
+from src.scripts.modular_pipeline import gt_evaluator
 
 
 class WorkshopMetricsTests(unittest.TestCase):
@@ -14,7 +14,7 @@ class WorkshopMetricsTests(unittest.TestCase):
         ground_truth, bottles = folder / "reference.xlsx", folder / "bottles.csv"
         reference.to_excel(ground_truth, index=False)
         predictions.to_csv(bottles, index=False)
-        output = gt_evaluate.main(["--ground-truth", str(ground_truth), "--bottles",
+        output = gt_evaluator.main(["--ground-truth", str(ground_truth), "--bottles",
                                    str(bottles), "--output", str(folder / "results.xlsx")])
         return load_workbook(output, data_only=True)
 
@@ -27,6 +27,14 @@ class WorkshopMetricsTests(unittest.TestCase):
                 metrics = iter(sheet.values)
                 self.assertEqual(next(metrics), ("Metric", "Value", "Basis"))
                 scores = {name: value for name, value, _ in metrics}
+                self.assertEqual(
+                    list(scores),
+                    ["Observed dangerous fills (%)", "PUSH F3", "Tare RMSE (g)",
+                     "Bottles predicted FILL", "Bottles predicted PUSH",
+                     "Bottles predicted INCOMPLETE", "Primagaz pushes caught",
+                     "Lecturer pushes caught", "Tares correctly identified",
+                     "Approval years correctly identified"],
+                )
                 self.assertEqual(sheet["A2"].value, "Observed dangerous fills (%)")
                 if isinstance(sheet["B2"].value, (int, float)):
                     self.assertIn("%", sheet["B2"].number_format)
@@ -64,15 +72,55 @@ class WorkshopMetricsTests(unittest.TestCase):
                          [500, 1000, None, None, None, None, -600, None, None])
         self.assertEqual([row["dangerous_fill"] for row in rows],
                          [True, False, None, None, False, False, False, None, None])
-        self.assertEqual(scores["Presented bottles"], 6)
-        self.assertEqual(scores["Matched bottles"], 5)
-        self.assertEqual(scores["Unmatched references"], 1)
-        self.assertEqual(scores["Extra predictions"], 1)
-        self.assertEqual(scores["FILLs exactly +500 g"], 1)
         self.assertAlmostEqual(scores["Observed dangerous fills (%)"], 1 / 6)
         self.assertAlmostEqual(scores["PUSH F3"], 10 / (10 + 9 + 2))
-        self.assertEqual(scores["Paired tares"], 3)
         self.assertAlmostEqual(scores["Tare RMSE (g)"], math.sqrt((500**2 + 1000**2 + 600**2) / 3))
+
+    def test_summary_action_counts_and_operator_push_catch_ratio(self):
+        reference = pd.DataFrame([
+            (1, "NOK", "NOK"), (2, "NOK", "NOK"),
+            (3, "OK", "OK"), (4, "NOK", "OK"),
+        ], columns=["id", "Primagaz_status", "classification"])
+        predictions = pd.DataFrame([
+            (1, "PUSH", "NOK"),
+            (2, "FILL", "INCOMPLETE"),
+            (3, "PUSH", "INCOMPLETE"),
+            (4, "PUSH", "INCOMPLETE"),
+        ], columns=["bottle_id", "station_action", "status"])
+        predictions["matching_status"] = "matched"
+        predictions["crossing_in_clip"] = True
+
+        scores, _ = self.export(reference, predictions)
+
+        self.assertEqual(scores["Bottles predicted FILL"], 1)
+        self.assertEqual(scores["Bottles predicted PUSH"], 3)
+        self.assertEqual(scores["Bottles predicted INCOMPLETE"], 3)
+        self.assertEqual(scores["Primagaz pushes caught"], "2 / 3")
+        self.assertEqual(scores["Lecturer pushes caught"], "1 / 2")
+
+    def test_tare_and_approval_year_accuracy_use_available_normalized_pairs(self):
+        reference = pd.DataFrame([
+            (1, 10.6, 2036),
+            (2, 15.0, 2026),
+            (3, 15.6, None),
+            (4, "?", 2029),
+            (5, 10.8, 2032),
+        ], columns=["id", "tarra", "year"])
+        predictions = pd.DataFrame([
+            (1, 10.68, "accepted", 2036.0, "accepted"),
+            (2, 15.09, "accepted", 2027, "accepted"),
+            (3, 15.68, "accepted", 2029, "accepted"),
+            (4, 17.0, "accepted", 2029, "accepted"),
+            (5, 10.7, "accepted", 2032, "accepted"),
+        ], columns=["bottle_id", "tare_kg", "tare_status",
+                    "approval_until_year", "approval_status"])
+        predictions["matching_status"] = "matched"
+        predictions["crossing_in_clip"] = True
+
+        scores, _ = self.export(reference, predictions)
+
+        self.assertEqual(scores["Tares correctly identified"], "3 / 4")
+        self.assertEqual(scores["Approval years correctly identified"], "3 / 4")
 
     def test_absent_or_invalid_action_does_not_inherit_visual_status(self):
         reference = pd.DataFrame([{"id": 1, "tarra": 10, "Primagaz_status": "NOK"}])
@@ -81,10 +129,12 @@ class WorkshopMetricsTests(unittest.TestCase):
                 predictions = pd.DataFrame([{"bottle_id": 1, "status": "OK", "tare_kg": 11, **action}])
                 scores, (row,) = self.export(reference, predictions)
                 self.assertIsNone(row["dangerous_fill"])
-                self.assertEqual(scores["Unknown station actions"], 1)
                 self.assertEqual(scores["Observed dangerous fills (%)"], "N/A")
                 self.assertEqual(scores["PUSH F3"], "N/A")
                 self.assertEqual(scores["Tare RMSE (g)"], 1000)
+                self.assertEqual(scores["Lecturer pushes caught"], "0 / 0")
+                self.assertEqual(scores["Tares correctly identified"], "0 / 1")
+                self.assertEqual(scores["Approval years correctly identified"], "0 / 0")
 
     def test_unreadable_lecturer_tare_and_empty_predictions(self):
         reference = pd.DataFrame([{"id": 1, "tarra": "10.0?", "Pr_Tare_KG": 9.0,
@@ -95,7 +145,6 @@ class WorkshopMetricsTests(unittest.TestCase):
                 scores, (row,) = self.export(reference, bottles)
                 self.assertIsNone(row["tare_error_g"])
                 self.assertIsNone(row["dangerous_fill"])
-                self.assertEqual(scores["FILLs with unknown tare error"], len(bottles))
                 self.assertEqual(scores["Observed dangerous fills (%)"], "N/A")
                 self.assertEqual(scores["PUSH F3"], "N/A")
                 self.assertEqual(scores["Tare RMSE (g)"], "N/A")
@@ -132,13 +181,8 @@ class WorkshopMetricsTests(unittest.TestCase):
                          [None, False, None, None, False, None, True])
         self.assertEqual([row["tare_error_g"] for row in rows],
                          [None, None, None, None, 100, None, 500])
-        self.assertEqual(scores["Presented bottles"], 7)
-        self.assertEqual(scores["Station FILLs"], 1)
         self.assertAlmostEqual(scores["Observed dangerous fills (%)"], 1 / 7)
-        self.assertEqual([scores[f"PUSH {kind}"] for kind in ("TP", "FP", "FN", "TN")],
-                         [1, 1, 0, 1])
         self.assertAlmostEqual(scores["PUSH F3"], 10 / 11)
-        self.assertEqual(scores["Paired tares"], 2)
         self.assertAlmostEqual(scores["Tare RMSE (g)"], math.sqrt((100**2 + 500**2) / 2))
 
     def test_a_run_of_only_unfinished_passages_has_no_scores(self):
@@ -152,10 +196,7 @@ class WorkshopMetricsTests(unittest.TestCase):
         ], columns=["bottle_id", "matching_status", "crossing_in_clip", "station_action", "tare_kg"])
 
         scores, rows = self.export(reference, predictions)
-        self.assertEqual(scores["Presented bottles"], 2)
-        self.assertEqual(scores["Paired tares"], 0)
-        for key in ("PUSH F3", "Tare RMSE (g)", "Full-precision tare RMSE (g)",
-                    "Observed dangerous fills (%)"):
+        for key in ("PUSH F3", "Tare RMSE (g)", "Observed dangerous fills (%)"):
             self.assertEqual(scores[key], "N/A")
         self.assertTrue(all(row["dangerous_fill"] is None and row["tare_error_g"] is None
                             for row in rows))
@@ -178,12 +219,7 @@ class WorkshopMetricsTests(unittest.TestCase):
         scores, rows = self.export(reference, predictions)
         self.assertEqual([row["tare_error_g"] for row in rows], [None, None, None, 200])
         self.assertIsNone(rows[2]["dangerous_fill"])
-        self.assertEqual(scores["Assessable FILLs"], 1)
-        self.assertEqual(scores["AI tare readings"], 1)
-        self.assertEqual(scores["Paired tares"], 1)
         self.assertEqual(scores["Tare RMSE (g)"], 200)
-        self.assertEqual(scores["PUSH TP"], 1)
-        self.assertEqual(scores["PUSH FP"], 1)
         self.assertAlmostEqual(scores["PUSH F3"], 10 / 11)
 
     def test_rmse_truncates_each_tare_to_tenths_and_safety_uses_full_precision(self):
@@ -197,14 +233,10 @@ class WorkshopMetricsTests(unittest.TestCase):
         predictions["station_action"] = "FILL"
 
         scores, rows = self.export(reference, predictions)
-        self.assertEqual(scores["Paired tares"], 3)
         self.assertAlmostEqual(scores["Tare RMSE (g)"], math.sqrt((0**2 + 100**2 + 500**2) / 3))
-        self.assertAlmostEqual(scores["Full-precision tare RMSE (g)"],
-                               math.sqrt((80**2 + 10**2 + 420**2) / 3))
         self.assertEqual([row["tare_error_g"] for row in rows], [80, 10, 420, None, None, None])
         self.assertEqual([row["dangerous_fill"] for row in rows],
                          [False, False, False, None, None, None])
-        self.assertEqual(scores["FILLs exactly +500 g"], 0)
 
     def test_results_store_tare_kg_to_tenths_and_keep_source_precision_for_safety(self):
         reference = pd.DataFrame([
@@ -243,7 +275,6 @@ class WorkshopMetricsTests(unittest.TestCase):
         self.assertNotIn("verified_tare_kg", row)
         self.assertNotIn("verified_tare_kg_prediction", row)
         self.assertEqual(scores["Tare RMSE (g)"], 0)
-        self.assertEqual(scores["Full-precision tare RMSE (g)"], 80)
         for retired in ("Stamp RMSE (g)", "Stamp RMSE on shared pairs (g)",
                         "Lecturer RMSE on shared pairs (g)"):
             self.assertNotIn(retired, scores)

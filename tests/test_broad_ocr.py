@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from src.scripts.modular_pipeline.broad_ocr import BroadOCR, TARE, YEAR, _Line
+from src.scripts.modular_pipeline.ocr.broad import BroadOCR, TARE, YEAR, _Line
 
 
 class BroadOCRTests(unittest.TestCase):

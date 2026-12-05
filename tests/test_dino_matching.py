@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import numpy as np
 import pandas as pd
 
-from src.scripts.modular_pipeline.m1_video_parser import VIDEO_CAMERAS, match_crossings
+from src.scripts.modular_pipeline.video_parser.video_parser import VIDEO_CAMERAS, match_crossings
 from src.scripts.modular_pipeline.orchestrator import inspect_crossings
 
 

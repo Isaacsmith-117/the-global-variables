@@ -7,10 +7,10 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from src.scripts.modular_pipeline.m1_video_parser import match_crossings
+from src.scripts.modular_pipeline.video_parser.video_parser import match_crossings
 from src.scripts.modular_pipeline.orchestrator import inspect_crossings, main
-from src.scripts.modular_pipeline.selective_ocr import SelectiveBottleOCR
-from src.scripts.modular_pipeline.passage_crops import position_crops
+from src.scripts.modular_pipeline.ocr.reader import SelectiveBottleOCR
+from src.scripts.modular_pipeline.ocr.passage import position_crops
 
 
 class Capture:
@@ -67,7 +67,7 @@ class PassageCropTests(unittest.TestCase):
         reader = SelectiveBottleOCR(field_reader, Mock(), Mock())
         predictions = inspect_crossings(classifier, [Capture() for _ in tracks], tracks, events,
                                         [0, 0, 0], 0, 6, passages=match_crossings(events, [0, 0, 0]),
-                                        selective_ocr=reader)
+                                        ocr=reader)
         middle, boxes, samples = field_reader.read_fields.call_args.args
         self.assertIs(classifier.predict.call_args.args[0], middle)
         self.assertEqual({box["frame"] for box in boxes.values()}, {3})
@@ -96,8 +96,8 @@ class PassageCropTests(unittest.TestCase):
         self.assertEqual(candidates["back_left"], [6, 5, 7])
         self.assertEqual(boxes["back_left"]["frame"], 5)
 
-    def test_reader_modes_are_mutually_exclusive(self):
+    def test_only_selective_model_bundle_option_is_supported(self):
         error = StringIO()
         with redirect_stderr(error), self.assertRaises(SystemExit):
-            main(["--fast-ocr", ".", "--selective-ocr", "."])
-        self.assertIn("not allowed with argument", error.getvalue())
+            main(["--fast-ocr", "."])
+        self.assertIn("unrecognized arguments", error.getvalue())

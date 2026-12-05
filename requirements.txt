@@ -1,5 +1,5 @@
 numpy
-opencv-python
+opencv-python==5.0.0.93
 pandas
 openpyxl
 torch
@@ -7,3 +7,5 @@ torchvision
 Pillow
 ultralytics~=8.4.171
 lap~=0.5.12
+onnxruntime==1.32.0
+onnx==1.23.2

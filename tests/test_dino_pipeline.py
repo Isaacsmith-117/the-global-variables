@@ -13,9 +13,8 @@ import numpy as np
 import pandas as pd
 
 from src.scripts.modular_pipeline import orchestrator
-from src.scripts.modular_pipeline import m1_video_parser as video_parser
-from src.scripts.modular_pipeline.m1_video_parser import bottle_table_row
-from src.scripts.modular_pipeline.station_decision import station_decision
+from src.scripts.modular_pipeline.video_parser import video_parser
+from src.scripts.modular_pipeline.video_parser.video_parser import bottle_table_row
 
 
 def selected(tare=10.7, approval="2025", visual="OK"):
@@ -27,18 +26,20 @@ def selected(tare=10.7, approval="2025", visual="OK"):
 
 class StationDecisionTests(unittest.TestCase):
     def test_fill_requires_usable_fields_and_known_inspection_year(self):
-        self.assertEqual(station_decision(selected(), True, 2025)["station_action"], "FILL")
+        decide = lambda p, year: orchestrator.make_final_decision(
+            p, year, ocr_enabled=True, station_mode=True)
+        self.assertEqual(decide(selected(), 2025)["station_action"], "FILL")
         for p, year in [(selected(4.9), 2025), (selected(approval="2041"), 2025),
                         (selected(approval="2025-13"), 2025), (selected(), None)]:
             with self.subTest(p=p, year=year):
-                result = station_decision(p, True, year)
+                result = decide(p, year)
                 self.assertEqual(result["station_action"], "PUSH")
                 self.assertFalse(result["inspection_complete"])
 
     def test_rejection_reports_all_known_causes_and_uncertainty(self):
         p = selected(approval="2024", visual="NOK")
         p["ocr_fields"]["tare_kg"] = {"status": "ambiguous", "value": None}
-        result = station_decision(p, True, 2025)
+        result = orchestrator.make_final_decision(p, 2025, ocr_enabled=True, station_mode=True)
         self.assertEqual(result["station_action"], "PUSH")
         self.assertFalse(result["inspection_complete"])
         self.assertFalse(result["approval_valid"])
@@ -50,21 +51,25 @@ class StationDecisionTests(unittest.TestCase):
         ])
 
     def test_expired_approval_can_be_a_complete_inspection(self):
-        result = station_decision(selected(approval="2024-10"), True, 2025)
+        result = orchestrator.make_final_decision(
+            selected(approval="2024-10"), 2025, ocr_enabled=True, station_mode=True)
         self.assertTrue(result["inspection_complete"])
         self.assertEqual(result["visual_status"], "OK")
         self.assertEqual(result["station_action"], "PUSH")
 
     def test_partial_triplet_stays_incomplete_and_keeps_matching_error(self):
-        result = station_decision({"status": "INCOMPLETE", "error": "Missing front crossing."}, True, 2025)
+        result = orchestrator.make_final_decision(
+            {"status": "INCOMPLETE", "error": "Missing front crossing."},
+            2025, ocr_enabled=True, station_mode=True)
         self.assertEqual(result["station_action"], "PUSH")
         self.assertEqual(result["final_status"], "INCOMPLETE")
         self.assertIn("Missing front crossing.", result["decision_messages"])
         self.assertEqual((result["tare_status"], result["approval_status"]), ("missing", "missing"))
 
     def test_visual_only_positive_is_actionable_but_ok_cannot_clear_station(self):
-        self.assertEqual(station_decision({"status": "NOK"}, False, None)["station_action"], "PUSH")
-        result = station_decision({"status": "OK"}, False, None)
+        self.assertEqual(orchestrator.make_final_decision(
+            {"status": "NOK"}, None, station_mode=True)["station_action"], "PUSH")
+        result = orchestrator.make_final_decision({"status": "OK"}, None, station_mode=True)
         self.assertEqual(result["visual_status"], "OK")
         self.assertIsNone(result["station_action"])
         self.assertFalse(result["inspection_complete"])
@@ -72,23 +77,15 @@ class StationDecisionTests(unittest.TestCase):
 
 class DinoPipelineTests(unittest.TestCase):
     def test_latest_card_waits_for_results_and_stays_until_next(self):
-        first = {"bottle_id": 1, "ready_frame": 2, **station_decision(selected(approval="2024"), True, 2025)}
-        second = {"bottle_id": 2, "ready_frame": 5, **station_decision(selected(), True, 2025)}
+        first = {"bottle_id": 1, "ready_frame": 2, **orchestrator.make_final_decision(
+            selected(approval="2024"), 2025, ocr_enabled=True, station_mode=True)}
+        second = {"bottle_id": 2, "ready_frame": 5, **orchestrator.make_final_decision(
+            selected(), 2025, ocr_enabled=True, station_mode=True)}
         predictions = {1: first, 2: second}
-        grid = np.zeros((720, 1280, 3), dtype=np.uint8)
-        with patch.object(video_parser.cv2, "putText") as text, patch.object(video_parser.cv2, "rectangle") as rectangle:
-            video_parser.draw_latest_bottle(grid, predictions, 1, 0)
-            text.assert_not_called()
-            for frame, expected in ((2, "Bottle 1  |  Action: PUSH"),
-                                    (4, "Bottle 1  |  Action: PUSH"),
-                                    (5, "Bottle 2  |  Action: FILL")):
-                text.reset_mock()
-                video_parser.draw_latest_bottle(grid, predictions, frame, 0)
-                self.assertEqual(text.call_args_list[0].args[1], expected)
-                left, top = rectangle.call_args.args[1]
-                right, bottom = rectangle.call_args.args[2]
-                self.assertEqual(left + right, grid.shape[1])
-                self.assertEqual(top + bottom, grid.shape[0])
+        cards = video_parser.schedule_decision_cards(predictions, 10, 0, 100)
+        for frame, expected in ((1, None), (2, 1), (4, 1), (5, 2), (90, 2)):
+            active = [p for start, end, p in cards if start <= frame < end]
+            self.assertEqual(active[-1]["bottle_id"] if active else None, expected)
 
     def test_video_uses_station_colors_without_crossing_lines_or_ocr_column(self):
         captures = []
@@ -105,9 +102,10 @@ class DinoPipelineTests(unittest.TestCase):
                     "crossed_at": [{1: 0, 2: 0} for _ in range(3)], "start": 0, "end": 3}
         predictions = {
             1: {"bottle_id": 1, "ready_frame": 1, "status": "OK",
-                **station_decision(selected(approval="2024"), True, 2025)},
+                **orchestrator.make_final_decision(selected(approval="2024"), 2025,
+                                                   ocr_enabled=True, station_mode=True)},
             2: {"bottle_id": 2, "ready_frame": 2, "status": "NOK",
-                **station_decision(selected(), True, 2025)},
+                **orchestrator.make_final_decision(selected(), 2025, ocr_enabled=True, station_mode=True)},
         }
         args = SimpleNamespace(start_seconds=0, seconds=None, _predictor=None, dino_reference="model",
                                classifier=None, binary_classifier=None, no_display=True)
@@ -133,13 +131,15 @@ class DinoPipelineTests(unittest.TestCase):
         self.assertEqual(tuple(frames[1][40, 40]), (70, 70, 255))
         self.assertEqual(tuple(frames[1][40, 160]), video_parser.GREY)
         self.assertEqual(tuple(frames[2][40, 160]), (60, 220, 70))
+        self.assertEqual(tuple(frames[2][359, 640]), (0, 0, 0))
+        self.assertIn("Latest bottle 1 | PUSH", texts)
+        self.assertIn("Latest bottle 2 | FILL", texts)
 
     def test_cli_rejects_incomplete_assets_and_conflicting_modes_before_opening_videos(self):
         assets = ["--dino-reference", "reference.npz", "--dino-weights", "encoder.pth", "--dino-source", "."]
         for flags, message in (
             (assets[:2], "together"),
-            (assets, "requires --camera-offsets"),
-            ([*assets, "--classifier", "legacy.pt"], "either the DINO or checkpoint-based"),
+            ([*assets, "--classifier", "legacy.pt"], "unrecognized arguments: --classifier"),
         ):
             with self.subTest(flags=flags):
                 with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as stop:
@@ -168,8 +168,8 @@ class DinoPipelineTests(unittest.TestCase):
             target = root / "result"
             args = ["--weights", str(model), "--videos", *videos, "--tracks-dir", str(root),
                     "--dino-reference", str(model), "--dino-weights", str(model), "--dino-source", str(root),
-                    "--camera-offsets", "0", "0", "0", "--device", "cpu", "--no-display"]
-            with patch("src.scripts.modular_pipeline.dino_classifier.DinoBottleClassifier") as factory:
+                    "--device", "cpu", "--no-display"]
+            with patch("src.scripts.modular_pipeline.orchestrator.DinoBottleClassifier") as factory:
                 classifier = factory.return_value
                 classifier.predict.return_value = {"bottle_id": 1, "status": "OK", "reasons": [],
                                                    "decision_source": "dino_nearest_mean",
@@ -179,10 +179,13 @@ class DinoPipelineTests(unittest.TestCase):
                 classifier.predict.assert_called_once()
             summary = json.loads((target / "predictions.json").read_text())
             self.assertEqual(summary["station_mode"], "visual_only")
+            self.assertEqual(summary["offsets"], [0, 0, 0])
             prediction, = summary["predictions"]
             with (target / "bottles.csv").open() as stream:
-                row, = csv.DictReader(stream)
-            self.assertEqual(bottle_table_row(prediction), ("-", "OK", "-", "-", "not_checked"))
+                reader = csv.DictReader(stream)
+                row, = reader
+            self.assertNotIn("visual_reasons", reader.fieldnames)
+            self.assertEqual(bottle_table_row(prediction), ("-", "OK", "-", "-"))
             self.assertEqual(row["visual_status"], prediction["status"])
             self.assertEqual(row["station_action"], "")
             self.assertEqual(json.loads(row["decision_messages"]), prediction["decision_messages"])
@@ -192,27 +195,35 @@ class DinoPipelineTests(unittest.TestCase):
             self.assertEqual(capture.get(cv2.CAP_PROP_FRAME_COUNT), 48)
             capture.release()
 
-            config = orchestrator.load_selection()
-            for limits in config["fields"].values():
-                limits.update(min_ocr_confidence=0.7, min_field_confidence=0.7, min_margin=0.1)
-            config_path = root / "selection.json"
-            config_path.write_text(json.dumps(config))
+            ocr_model_dir = root / "fast-ocr"
+            ocr_model_dir.mkdir()
             target = root / "with_ocr"
-            observations = [{"field": name, "value": value, "field_confidence": 0.9,
-                             "ocr_confidence": 0.9, "box": [1, 1, 5, 5], "source": "field_region"}
-                            for name, value in (("tare_kg", 10.7), ("approval_until_date", "2025"))]
-            with (patch("src.scripts.modular_pipeline.dino_classifier.DinoBottleClassifier", return_value=classifier),
-                  patch.object(orchestrator, "BottleOCR") as reader):
-                reader.return_value.selection = config
-                reader.return_value.read.return_value = {"readings": [], "fields": {}, "candidates": observations}
-                orchestrator.main([*args, "--output", str(target), "--ocr", "--ocr-selection-config",
-                                   str(config_path), "--inspection-year", "2025", "--seconds", "1.8"])
-                self.assertEqual(reader.return_value.read.call_count, 3)
+            views = {camera: {"image_size": [64, 48], "proposals": [], "readings": [], "candidates": []}
+                     for camera in orchestrator.VIDEO_CAMERAS}
+            fields = {
+                "tare_kg": {"status": "accepted", "value": 10.7},
+                "approval_until_date": {"status": "accepted", "value": "2025"},
+            }
+            with (patch("src.scripts.modular_pipeline.orchestrator.DinoBottleClassifier", return_value=classifier),
+                  patch.object(orchestrator.BottleOCR, "from_directory") as reader_factory):
+                reader = reader_factory.return_value
+                reader.read_passage.return_value = {"ocr": views, "ocr_fields": fields}
+                reader.field_reader.models.backend = "cpu"
+                orchestrator.main([*args, "--output", str(target), "--ocr", str(ocr_model_dir),
+                                   "--inspection-year", "2025", "--seconds", "1.8",
+                                   "--camera-offsets", "0", "0", "0"])
+                reader_factory.assert_called_once_with(ocr_model_dir)
+                self.assertEqual(reader.read_passage.call_count, 1)
             summary = json.loads((target / "predictions.json").read_text())
+            self.assertEqual(summary["ocr_model_dir"], str(ocr_model_dir))
+            self.assertEqual(summary["ocr_reader"], "selective")
+            self.assertEqual(summary["ocr_backend"], "cpu")
+            self.assertNotIn("ocr_selection", summary)
+            self.assertNotIn("ocr_fields", summary)
             prediction, = summary["predictions"]
             with (target / "bottles.csv").open() as stream:
                 row, = csv.DictReader(stream)
-            self.assertEqual(bottle_table_row(prediction), ("FILL", "OK", "10.7", "2025", "accepted"))
+            self.assertEqual(bottle_table_row(prediction), ("FILL", "OK", "10.7", "2025"))
             self.assertEqual(prediction["station_action"], row["station_action"])
             self.assertEqual(json.loads(row["decision_messages"]), prediction["decision_messages"])
             self.assertTrue(prediction["inspection_complete"])

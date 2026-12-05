@@ -11,27 +11,27 @@ From the repository root, create a Python 3.13 environment. The commands below u
 ```sh
 python3.13 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt -r requirements-ocr-fast.txt
+python -m pip install -r requirements.txt
 ```
 
-**Inputs and models.** Obtain the team's authorized `13_44` videos, reference workbook and saved tracks. Put them at the paths below. The [bottle detector](src/models/cosminCloud101Epochs.pt) ships in Git. Place the pinned DINOv2 source and encoder, fitted OK-bottle reference, and fast OCR bundle under `data/models/`. The pipeline guide covers [DINO setup](src/scripts/modular_pipeline/README.md#dino-visual-classifier) and [OCR model preparation](src/scripts/modular_pipeline/README.md#fast-ocr). Keep plant footage, workbooks and derived bottle data local.
+**Inputs and models.** Obtain the team's authorized `13_44` videos, reference workbook and saved tracks. Put them at the paths below. Keep the bottle detector, DINOv2 source and encoder, fitted OK-bottle reference, and selective OCR bundle under `src/models/`. The pipeline guide covers [DINO setup](src/scripts/modular_pipeline/README.md#dino-visual-classifier) and [OCR model preparation](src/scripts/modular_pipeline/README.md#selective-ocr). Keep plant footage, workbooks and derived bottle data local.
 
 ```sh
 video=data/primagaz_vids/13_44
 out=src/runs/ws8-13_44
 python -m src.scripts.modular_pipeline.orchestrator \
   --videos "$video/13_44_back_left_cropped.mp4" "$video/13_44_back_right_cropped.mp4" "$video/13_44_front_cropped.mp4" \
-  --weights src/models/cosminCloud101Epochs.pt --camera-offsets 0 -12 -29 \
+  --weights src/models/detector_weights.pt --camera-offsets 0 -12 -29 \
   --tracks-dir data/derived/video-crops-v2-20261110/recordings/13_44/tracks \
-  --dino-source data/models/dinov2 --dino-weights data/models/dinov2_vits14_pretrain.pth \
-  --dino-reference data/models/dino-reference.npz --fast-ocr data/models/fast-ocr \
+  --dino-source src/models/dinov2 --dino-weights src/models/dinov2_vits14_pretrain.pth \
+  --dino-reference src/models/dino-reference.npz --ocr src/models/fast-ocr \
   --inspection-year 2025 --device cpu --no-display --output "$out"
 
-python -m src.scripts.modular_pipeline.gt_evaluate \
+python -m src.scripts.modular_pipeline.gt_evaluator \
   --bottles "$out/bottles.csv" --ground-truth "$video/13_44_ground_truth_ai_app.xlsx" --output "$out/results.xlsx"
 ```
 
-For the improved reader, prepare the [two additional OCR models](src/scripts/modular_pipeline/README.md#selective-ocr) and replace `--fast-ocr` with `--selective-ocr` in the same command. On the 153 matched rehearsal passages, it read 115/129 known tares and 100/122 known approval years correctly. The submitted setup read 103/129 and 86/122.
+The selective reader requires the [two additional OCR models](src/scripts/modular_pipeline/README.md#ocr-model-bundle). On the 153 matched rehearsal passages, it read 115/129 known tares and 100/122 known approval years correctly. The submitted setup read 103/129 and 86/122.
 
 The run writes an annotated video, per-bottle CSV, detailed JSON and scored workbook in `$out`. The offsets and inspection year belong to this recording. To generate fresh tracks, omit `--tracks-dir` and use a new output directory.
 

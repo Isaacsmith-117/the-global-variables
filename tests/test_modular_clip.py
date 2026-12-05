@@ -9,7 +9,8 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from src.scripts.modular_pipeline import m1_video_parser, orchestrator
+from src.scripts.modular_pipeline.video_parser import video_parser
+from src.scripts.modular_pipeline import orchestrator
 
 
 class ModularClipTests(unittest.TestCase):
@@ -25,7 +26,7 @@ class ModularClipTests(unittest.TestCase):
             weights = root / "weights.pt"
             weights.touch()
             videos = []
-            for camera in m1_video_parser.VIDEO_CAMERAS:
+            for camera in video_parser.VIDEO_CAMERAS:
                 video = root / f"{camera}.mp4"
                 video.touch()
                 videos.append(str(video))
@@ -37,22 +38,27 @@ class ModularClipTests(unittest.TestCase):
             cap.get.side_effect = {cv2.CAP_PROP_FRAME_WIDTH: 160, cv2.CAP_PROP_FRAME_HEIGHT: 80,
                                    cv2.CAP_PROP_FPS: 10, cv2.CAP_PROP_FRAME_COUNT: 104}.__getitem__
             cap.read.return_value = True, np.zeros((80, 160, 3), dtype=np.uint8)
-            model = Mock(reason_order=(), enabled=(), reason_schema_version=2, project_policy="test")
+            model = Mock()
             model.predict.side_effect = lambda views, bottle_id: {"status": "OK", "reasons": []}
             reader = Mock()
             reader.field_reader.models.backend = "test"
             reader.read_passage.side_effect = lambda crops, boxes, frames: {
                 "ocr_status": "complete", "ocr_last_frame": boxes["front"]["frame"] + 3
             }
-            optical_args = ["--selective-ocr", str(root)] if selective else []
-            with (patch.object(orchestrator.SelectiveBottleOCR, "from_directory", return_value=reader),
+            optical_args = ["--ocr", str(root)] if selective else []
+            with (patch.object(orchestrator.BottleOCR, "from_directory", return_value=reader),
                   patch.object(cv2, "VideoCapture", return_value=cap), patch.object(cv2, "VideoWriter") as writer,
                   patch.object(cv2, "imshow"), patch.object(cv2, "waitKey", return_value=ord("q")),
-                  patch.object(cv2, "destroyAllWindows"), patch.object(orchestrator, "BottleClassifier", return_value=model)):
-                orchestrator.main(["--videos", *videos, "--weights", str(weights), "--classifier", str(weights),
+                  patch.object(cv2, "line") as draw_line,
+                  patch.object(cv2, "destroyAllWindows"),
+                  patch.object(orchestrator, "DinoBottleClassifier", return_value=model)):
+                orchestrator.main(["--videos", *videos, "--weights", str(weights),
+                                   "--dino-reference", str(weights), "--dino-weights", str(weights),
+                                   "--dino-source", str(root),
                                    "--tracks-dir", str(root), "--output", str(root / "out"),
                                    "--start-seconds", "4", "--seconds", "5", "--device", "cpu", *optical_args])
             writer.return_value.write.assert_called_once()
+            draw_line.assert_not_called()
             self.assertEqual(model.predict.call_count, 2)
             result = json.loads((root / "out/predictions.json").read_text())
             self.assertEqual((result["start_frame"], result["end_frame"], result["requested_end_frame"]), (40, 41, 90))
