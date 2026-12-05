@@ -191,7 +191,7 @@ def make_final_decision(prediction, current_year=None, *, ocr_enabled=False, sta
 
 def inspect_counts(predictions, frame, start):
     completed = [prediction for prediction in predictions.values()
-                 if start <= prediction["ready_frame"] <= frame]
+                 if inspection_in_clip(prediction, start, frame + 1)]
     return {
         status: sum(prediction["status"] == status for prediction in completed)
         for status in ("OK", "NOK", "INCOMPLETE")

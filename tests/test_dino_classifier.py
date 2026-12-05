@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image
 import torch
 
-from scripts.modular_pipeline.classifier import classifier as dino
+from src.scripts.modular_pipeline.classifier import classifier as dino
 from src.scripts.helpers import fit_dino_reference as fit
 
 

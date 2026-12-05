@@ -12,7 +12,7 @@ from ultralytics import YOLO
 import torch
 
 from ..pipeline_config import (
-    COLORS, GREY, IMAGE_SIZE, LINE_FRAC, MAX_CROSSING_SPREAD_FRAMES,
+    GREY, IMAGE_SIZE, LINE_FRAC, MAX_CROSSING_SPREAD_FRAMES,
     MIN_MOVE_FRAC, MIN_TRACK_FRAMES, TILE_WIDTH, TRACK_CONFIDENCE, TRACKER, VIDEO_CAMERAS,
 )
 
@@ -135,26 +135,17 @@ def synchronize_crossings(events, camera_offsets=None):
     return offsets, passages
 
 
-def draw_tag(frame, lines, x, y, color):
-    lines = [part for line in lines for part in textwrap.wrap(line, width=48)]
-    widths = [cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)[0][0] for line in lines]
-    width, height = max(widths) + 10, 22 * len(lines) + 6
-    x = max(0, min(x, frame.shape[1] - width))
-    y = max(0, min(y - height, frame.shape[0] - height))
-    cv2.rectangle(frame, (x, y), (x + width, y + height), (12, 12, 12), -1)
-    for index, line in enumerate(lines):
-        cv2.putText(frame, line, (x + 5, y + 19 + index * 22),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
+def station_color(prediction):
+    action = prediction.get("station_action") if prediction is not None else None
+    return {"FILL": (60, 220, 70), "PUSH": (70, 70, 255)}.get(action, GREY)
 
 
 def decision_card_content(prediction):
     """Return card labels and BGR colors from the final station evidence."""
     green = (60, 220, 70)
     red = (70, 70, 255)
-    orange = (0, 165, 255)
     decision = prediction.get("station_action") or prediction.get("final_status", "INCOMPLETE")
-    decision = {"OK": "FILL", "NOK": "PUSH", "NOT_CHECKED": "INCOMPLETE"}.get(decision, decision)
-    decision_color = {"FILL": green, "PUSH": red, "INCOMPLETE": orange}.get(decision, orange)
+    decision_color = station_color(prediction)
 
     visual = prediction.get("visual_status", prediction.get("status"))
     visual = visual if visual in ("OK", "NOK") else "?"
@@ -215,23 +206,25 @@ def bottle_table_row(prediction):
     return short_status, visual_status, tare, year
 
 
-def schedule_decision_cards(predictions, fps, start, end, duration_seconds=2.0):
-    """Schedule each decision after its evidence frame; later cards can replace earlier ones."""
-    duration = max(1, round(fps * duration_seconds))
+def schedule_decision_cards(predictions, fps, start, end):
+    """Keep a decision visible until the next completed decision."""
     cards = []
     ordered = sorted(predictions.values(), key=lambda p: p.get("ready_frame", start))
     for prediction in ordered:
-        card_start = max(start, prediction.get("ready_frame", start))
+        card_start = prediction.get("ready_frame", start)
+        if card_start < start:
+            continue
         if card_start >= end:
             continue
-        card_end = min(end, card_start + duration)
-        cards.append((card_start, card_end, prediction))
+        cards.append((card_start, end, prediction))
     return cards
 
 
 def draw_decision_card(frame, prediction):
     """Draw the opaque centered station decision card over the rendered video."""
-    width, height = 300, 210
+    messages = [part for message in prediction.get("decision_messages", [])
+                for part in textwrap.wrap(message, width=32)]
+    width, height = 300, 210 + 22 * len(messages)
     x = (frame.shape[1] - width) // 2
     y = (frame.shape[0] - height) // 2
     cv2.rectangle(frame, (x, y), (x + width, y + height), (16, 16, 16), -1)
@@ -239,6 +232,8 @@ def draw_decision_card(frame, prediction):
 
     content = decision_card_content(prediction)
     title, title_color = content[0]
+    if "bottle_id" in prediction:
+        title = f"Bottle {prediction['bottle_id']} | {title}"
     font = cv2.FONT_HERSHEY_SIMPLEX
     (text_width, _), _ = cv2.getTextSize(title, font, 0.9, 2)
     cv2.putText(frame, title, (x + (width - text_width) // 2, y + 48),
@@ -247,6 +242,9 @@ def draw_decision_card(frame, prediction):
         (text_width, _), _ = cv2.getTextSize(text, font, 0.75, 2)
         cv2.putText(frame, text, (x + (width - text_width) // 2, y + 98 + index * 38),
                     font, 0.75, color, 2, cv2.LINE_AA)
+    for index, message in enumerate(messages):
+        cv2.putText(frame, message, (x + 10, y + 210 + index * 22),
+                    font, 0.45, (235, 235, 235), 1, cv2.LINE_AA)
 
 
 def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=None):
@@ -289,9 +287,7 @@ def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=N
             cv2.rectangle(panel, (10, y - 17), (16, y + 5),
                           (0, 220, 255), -1)
 
-        status_color = {"OK": (60, 220, 70), "NOK": (70, 70, 255),
-                        "FILL": (60, 220, 70), "PUSH": (70, 70, 255),
-                        "INCOMPLETE": (0, 200, 255)}.get(final_status, (180, 180, 180))
+        status_color = station_color(prediction)
         cv2.putText(panel, str(prediction.get("bottle_id", "-")), (20, y),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
         cv2.putText(panel, str(final_status), (55, y),
@@ -427,19 +423,14 @@ class VideoParser:
                     passed = source_frame >= crossed_at[camera_index][row.track_id]
                     if passed:
                         seen.add(bottle_id)
-                    color = COLORS[bottle_id % len(COLORS)] if passed else GREY
                     label = f"ID {bottle_id}" if passed else "ID ?"
-                    lines = [f"{label} {row.conf:.2f}"]
                     prediction = predictions.get(bottle_id)
                     ready = prediction is not None and synchronized_frame >= prediction["ready_frame"]
-                    if dino:
-                        status = prediction["status"] if ready else "Inspecting"
-                        color = {"OK": (60, 220, 70), "NOK": (70, 70, 255),
-                                 "INCOMPLETE": (0, 200, 255)}.get(status, GREY)
-                    lines = [f"ID {bottle_id} {row.conf:.2f}"]
+                    color = station_color(prediction if ready else None)
                     x1, y1, x2, y2 = int(row.x1 * sx), int(row.y1 * sy), int(row.x2 * sx), int(row.y2 * sy)
                     cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                    draw_tag(frame, lines, x1, y1, color)
+                    cv2.putText(frame, label, (max(0, x1), max(16, y1 - 5)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
                 cv2.putText(frame, videos[camera_index].stem, (10, frame.shape[0] - 15),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
                 tiles.append(frame)

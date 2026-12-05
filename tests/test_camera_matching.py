@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from scripts.modular_pipeline.video_parser.video_parser import VIDEO_CAMERAS, VideoParser, match_crossings, synchronize_crossings
+from src.scripts.modular_pipeline.video_parser.video_parser import VIDEO_CAMERAS, VideoParser, match_crossings, synchronize_crossings
 from src.scripts.modular_pipeline.orchestrator import inspect_crossings
 
 

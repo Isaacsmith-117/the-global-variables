@@ -4,7 +4,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from scripts.modular_pipeline.video_parser.video_parser import (
+from src.scripts.modular_pipeline.video_parser.video_parser import (
     decision_card_content,
     draw_bottle_table,
     draw_decision_card,
@@ -50,7 +50,7 @@ class DecisionCardTests(unittest.TestCase):
         })
         self.assertEqual([text for text, _ in incomplete],
                          ["INCOMPLETE", "Visual: ?", "Tare: ?", "Year: ?"])
-        self.assertEqual(incomplete[0][1], (0, 165, 255))
+        self.assertEqual(incomplete[0][1], (160, 160, 160))
         self.assertTrue(all(color == (70, 70, 255) for _, color in incomplete[1:]))
 
     def test_new_card_overwrites_an_active_card_and_each_waits_for_ready_frame(self):
@@ -60,7 +60,7 @@ class DecisionCardTests(unittest.TestCase):
         cards = schedule_decision_cards({1: first, 2: second}, fps=10, start=0, end=100)
 
         self.assertEqual([(start, stop, prediction["bottle_id"]) for start, stop, prediction in cards],
-                         [(10, 30, 1), (15, 35, 2)])
+                         [(10, 100, 1), (15, 100, 2)])
         active = cards[0]
         for card in cards[1:]:
             if card[0] <= 15:
@@ -71,15 +71,15 @@ class DecisionCardTests(unittest.TestCase):
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
         prediction = {"final_status": "OK", "visual_status": "OK", "tare_status": "missing",
                       "approval_status": "missing"}
-        with patch("scripts.modular_pipeline.video_parser.video_parser.cv2.putText") as put_text, \
-             patch("scripts.modular_pipeline.video_parser.video_parser.cv2.rectangle") as rectangle:
+        with patch("src.scripts.modular_pipeline.video_parser.video_parser.cv2.putText") as put_text, \
+             patch("src.scripts.modular_pipeline.video_parser.video_parser.cv2.rectangle") as rectangle:
             draw_decision_card(frame, prediction)
             draw_bottle_table(np.zeros((500, 640, 3), dtype=np.uint8), {1: {
                 **prediction, "bottle_id": 1, "ready_frame": 1,
             }}, synchronized_frame=2, start=0)
 
         self.assertEqual(rectangle.call_args_list[0].args[1:4],
-                         ((390, 255), (890, 465), (16, 16, 16)))
+                         ((490, 255), (790, 465), (16, 16, 16)))
         labels = [call.args[1] for call in put_text.call_args_list]
         self.assertNotIn("OCR", labels)
         self.assertIn("YEAR", labels)
@@ -89,7 +89,7 @@ class DecisionCardTests(unittest.TestCase):
         self.assertTrue(all(call.args[4] == 0.75 and call.args[6] == 2 for call in card_lines))
         for call in card_lines:
             text_width = cv2.getTextSize(call.args[1], cv2.FONT_HERSHEY_SIMPLEX, 0.75, 2)[0][0]
-            self.assertEqual(call.args[2][0], 390 + (500 - text_width) // 2)
+            self.assertEqual(call.args[2][0], 490 + (300 - text_width) // 2)
 
 
 if __name__ == "__main__":

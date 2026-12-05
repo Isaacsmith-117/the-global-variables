@@ -5,13 +5,16 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
+import pandas as pd
 
 from src.scripts.modular_pipeline import orchestrator
-from scripts.modular_pipeline.video_parser.video_parser import bottle_table_row
+from src.scripts.modular_pipeline.video_parser import video_parser
+from src.scripts.modular_pipeline.video_parser.video_parser import bottle_table_row
 
 
 def selected(tare=10.7, approval="2025", visual="OK"):
@@ -73,6 +76,62 @@ class StationDecisionTests(unittest.TestCase):
 
 
 class DinoPipelineTests(unittest.TestCase):
+    def test_latest_card_waits_for_results_and_stays_until_next(self):
+        first = {"bottle_id": 1, "ready_frame": 2, **orchestrator.make_final_decision(
+            selected(approval="2024"), 2025, ocr_enabled=True, station_mode=True)}
+        second = {"bottle_id": 2, "ready_frame": 5, **orchestrator.make_final_decision(
+            selected(), 2025, ocr_enabled=True, station_mode=True)}
+        predictions = {1: first, 2: second}
+        cards = video_parser.schedule_decision_cards(predictions, 10, 0, 100)
+        for frame, expected in ((1, None), (2, 1), (4, 1), (5, 2), (90, 2)):
+            active = [p for start, end, p in cards if start <= frame < end]
+            self.assertEqual(active[-1]["bottle_id"] if active else None, expected)
+
+    def test_video_uses_station_colors_without_crossing_lines_or_ocr_column(self):
+        captures = []
+        for _ in range(3):
+            capture = Mock()
+            capture.get.return_value = 90
+            capture.read.return_value = (True, np.zeros((90, 160, 3), dtype=np.uint8))
+            captures.append(capture)
+        rows = pd.DataFrame([[1, 10, 10, 30, 70, 0.9], [2, 40, 10, 60, 70, 0.9]],
+                            columns=["track_id", "x1", "y1", "x2", "y2", "conf"])
+        prepared = {"captures": captures, "fps": 1, "widths": [160] * 3, "offsets": [0] * 3,
+                    "boxes": [{frame: rows for frame in range(3)} for _ in range(3)],
+                    "global_ids": [{1: 1, 2: 2} for _ in range(3)],
+                    "crossed_at": [{1: 0, 2: 0} for _ in range(3)], "start": 0, "end": 3}
+        predictions = {
+            1: {"bottle_id": 1, "ready_frame": 1, "status": "OK",
+                **orchestrator.make_final_decision(selected(approval="2024"), 2025,
+                                                   ocr_enabled=True, station_mode=True)},
+            2: {"bottle_id": 2, "ready_frame": 2, "status": "NOK",
+                **orchestrator.make_final_decision(selected(), 2025, ocr_enabled=True, station_mode=True)},
+        }
+        args = SimpleNamespace(start_seconds=0, seconds=None, _predictor=None, dino_reference="model",
+                               classifier=None, binary_classifier=None, no_display=True)
+        writer = Mock()
+        writer.isOpened.return_value = True
+        frames = []
+        writer.write.side_effect = lambda frame: frames.append(frame.copy())
+        original_put_text = cv2.putText
+        texts = []
+
+        def capture_text(image, text, *args, **kwargs):
+            texts.append(text)
+            return original_put_text(image, text, *args, **kwargs)
+
+        with (patch.object(video_parser.cv2, "VideoWriter", return_value=writer),
+              patch.object(video_parser.cv2, "line") as line,
+              patch.object(video_parser.cv2, "putText", side_effect=capture_text)):
+            video_parser.VideoParser().render([Path("a.mp4"), Path("b.mp4"), Path("c.mp4")],
+                                             prepared, predictions, Path("."), args)
+        line.assert_not_called()
+        self.assertNotIn("OCR", texts)
+        self.assertEqual(tuple(frames[0][40, 40]), video_parser.GREY)
+        self.assertEqual(tuple(frames[1][40, 40]), (70, 70, 255))
+        self.assertEqual(tuple(frames[1][40, 160]), video_parser.GREY)
+        self.assertEqual(tuple(frames[2][40, 160]), (60, 220, 70))
+
     def test_cli_rejects_incomplete_assets_and_conflicting_modes_before_opening_videos(self):
         assets = ["--dino-reference", "reference.npz", "--dino-weights", "encoder.pth", "--dino-source", "."]
         for flags, message in (

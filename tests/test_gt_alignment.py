@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from scripts.modular_pipeline.gt_evaluator import evaluate
+from src.scripts.modular_pipeline.gt_evaluator import evaluate
 
 
 class GroundTruthAlignmentTests(unittest.TestCase):

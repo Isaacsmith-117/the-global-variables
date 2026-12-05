@@ -3,7 +3,7 @@ import tempfile
 import unittest
 
 import pandas as pd
-from scripts.modular_pipeline.ocr import ocr
+from src.scripts.modular_pipeline.ocr import ocr
 from src.scripts.modular_pipeline import orchestrator
 
 

@@ -9,12 +9,18 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from scripts.modular_pipeline.video_parser import video_parser
+from src.scripts.modular_pipeline.video_parser import video_parser
 from src.scripts.modular_pipeline import orchestrator
 
 
 class ModularClipTests(unittest.TestCase):
     def test_nonzero_start_and_early_quit_keep_actual_counts_and_full_inspections(self):
+        self.check_early_quit(selective=False)
+
+    def test_quit_after_crossing_before_last_ocr_frame_excludes_decision(self):
+        self.check_early_quit(selective=True)
+
+    def check_early_quit(self, selective):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             weights = root / "weights.pt"
@@ -34,7 +40,14 @@ class ModularClipTests(unittest.TestCase):
             cap.read.return_value = True, np.zeros((80, 160, 3), dtype=np.uint8)
             model = Mock()
             model.predict.side_effect = lambda views, bottle_id: {"status": "OK", "reasons": []}
-            with (patch.object(cv2, "VideoCapture", return_value=cap), patch.object(cv2, "VideoWriter") as writer,
+            reader = Mock()
+            reader.field_reader.models.backend = "test"
+            reader.read_passage.side_effect = lambda crops, boxes, frames: {
+                "ocr_status": "complete", "ocr_last_frame": boxes["front"]["frame"] + 3
+            }
+            optical_args = ["--ocr", str(root)] if selective else []
+            with (patch.object(orchestrator.BottleOCR, "from_directory", return_value=reader),
+                  patch.object(cv2, "VideoCapture", return_value=cap), patch.object(cv2, "VideoWriter") as writer,
                   patch.object(cv2, "imshow"), patch.object(cv2, "waitKey", return_value=ord("q")),
                   patch.object(cv2, "line") as draw_line,
                   patch.object(cv2, "destroyAllWindows"),
@@ -43,19 +56,21 @@ class ModularClipTests(unittest.TestCase):
                                    "--dino-reference", str(weights), "--dino-weights", str(weights),
                                    "--dino-source", str(root),
                                    "--tracks-dir", str(root), "--output", str(root / "out"),
-                                   "--start-seconds", "4", "--seconds", "5", "--device", "cpu"])
+                                   "--start-seconds", "4", "--seconds", "5", "--device", "cpu", *optical_args])
             writer.return_value.write.assert_called_once()
             draw_line.assert_not_called()
             self.assertEqual(model.predict.call_count, 2)
             result = json.loads((root / "out/predictions.json").read_text())
             self.assertEqual((result["start_frame"], result["end_frame"], result["requested_end_frame"]), (40, 41, 90))
-            self.assertEqual(result["counts"], {"OK": 1, "NOK": 0, "INCOMPLETE": 0})
+            if selective:
+                self.assertGreater(result["predictions"][0]["ocr_last_frame"], result["end_frame"])
+            self.assertEqual(result["counts"], {"OK": 0 if selective else 1, "NOK": 0, "INCOMPLETE": 0})
             self.assertEqual([(p["ready_frame"], p["crossing_in_clip"]) for p in result["predictions"]],
-                             [(40, True), (82, False)])
+                             [(40, not selective), (82, False)])
             with (root / "out/bottles.csv").open() as f:
                 rows = list(csv.DictReader(f))
             self.assertEqual([(r["matching_status"], r["crossing_in_clip"]) for r in rows],
-                             [("matched", "True"), ("matched", "False")])
+                             [("matched", str(not selective)), ("matched", "False")])
 
     def test_empty_csv_preserves_matching_columns(self):
         with tempfile.TemporaryDirectory() as folder:

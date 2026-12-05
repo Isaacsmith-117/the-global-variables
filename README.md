@@ -27,9 +27,11 @@ python -m src.scripts.modular_pipeline.orchestrator \
   --dino-reference src/models/dino-reference.npz --ocr src/models/fast-ocr \
   --inspection-year 2025 --device cpu --no-display --output "$out"
 
-python -m src.scripts.modular_pipeline.gt_evaluate \
+python -m src.scripts.modular_pipeline.gt_evaluator \
   --bottles "$out/bottles.csv" --ground-truth "$video/13_44_ground_truth_ai_app.xlsx" --output "$out/results.xlsx"
 ```
+
+The selective reader requires the [two additional OCR models](src/scripts/modular_pipeline/README.md#ocr-model-bundle). On the 153 matched rehearsal passages, it read 115/129 known tares and 100/122 known approval years correctly. The submitted setup read 103/129 and 86/122.
 
 The run writes an annotated video, per-bottle CSV, detailed JSON and scored workbook in `$out`. The offsets and inspection year belong to this recording. To generate fresh tracks, omit `--tracks-dir` and use a new output directory.
 

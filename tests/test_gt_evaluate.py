@@ -5,7 +5,7 @@ from pathlib import Path
 import pandas as pd
 from openpyxl import load_workbook
 
-from scripts.modular_pipeline.gt_evaluator import evaluate
+from src.scripts.modular_pipeline.gt_evaluator import evaluate
 
 
 class GroundTruthMatchingTests(unittest.TestCase):

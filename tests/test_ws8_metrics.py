@@ -6,7 +6,7 @@ from pathlib import Path
 import pandas as pd
 from openpyxl import load_workbook
 
-from scripts.modular_pipeline import gt_evaluator
+from src.scripts.modular_pipeline import gt_evaluator
 
 
 class WorkshopMetricsTests(unittest.TestCase):
