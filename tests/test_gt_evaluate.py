@@ -5,7 +5,7 @@ from pathlib import Path
 import pandas as pd
 from openpyxl import load_workbook
 
-from src.scripts.modular_pipeline.gt_evaluate import evaluate
+from scripts.modular_pipeline.gt_evaluator import evaluate
 
 
 class GroundTruthMatchingTests(unittest.TestCase):
@@ -29,21 +29,15 @@ class GroundTruthMatchingTests(unittest.TestCase):
             workbook = load_workbook(output_path)
             worksheet = workbook["Results"]
 
-            self.assertEqual(worksheet.auto_filter.ref, "A1:E3")
-            self.assertEqual(len(worksheet.conditional_formatting), 2)
-            self.assertEqual(
-                [str(rule.sqref) for rule in worksheet.conditional_formatting],
-                ["A2:C3", "D2:E3"],
-            )
-            for conditional_range in worksheet.conditional_formatting:
-                rule, = worksheet.conditional_formatting[conditional_range]
-                self.assertIsNone(rule.dxf.fill.patternType)
-                self.assertEqual(rule.dxf.fill.bgColor.rgb[:2], "FF")
+            self.assertEqual(worksheet.auto_filter.ref, "A1:H3")
+            self.assertEqual(len(worksheet.conditional_formatting), 0)
             self.assertEqual(worksheet["A1"].fill.fgColor.rgb, "004472C4")
             self.assertEqual(worksheet["D1"].fill.fgColor.rgb, "00548235")
+            self.assertEqual(worksheet["A2"].fill.fgColor.rgb, "FFDDEBF7")
+            self.assertEqual(worksheet["D2"].fill.fgColor.rgb, "FFE2F0D9")
             workbook.close()
 
-    def test_sequence_values_are_ignored_and_timestamp_is_used_after_id_misses(self):
+    def test_sequence_match_takes_precedence_over_timestamp_after_id_misses(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             ground_truth_path = root / "ground_truth.xlsx"
@@ -63,9 +57,9 @@ class GroundTruthMatchingTests(unittest.TestCase):
             ]).to_csv(bottles_path, index=False)
 
             evaluate(ground_truth_path, bottles_path, output_path, time_tolerance=1)
-            result = pd.read_excel(output_path)
+            result = pd.read_excel(output_path, sheet_name="Results")
 
-            self.assertEqual(result.loc[0, "status_prediction"], "nearest-time")
+            self.assertEqual(result.loc[0, "status_prediction"], "wrong-time")
 
     def test_matching_id_takes_precedence_over_a_closer_timestamp(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -86,9 +80,37 @@ class GroundTruthMatchingTests(unittest.TestCase):
             ]).to_csv(bottles_path, index=False)
 
             evaluate(ground_truth_path, bottles_path, output_path, time_tolerance=1)
-            result = pd.read_excel(output_path)
+            result = pd.read_excel(output_path, sheet_name="Results")
 
             self.assertEqual(result.loc[0, "status_prediction"], "id-match")
+
+    def test_worker_push_and_pipeline_fill_highlights_the_whole_row_red(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ground_truth_path = root / "ground_truth.xlsx"
+            bottles_path = root / "bottles.csv"
+            output_path = root / "results.xlsx"
+
+            pd.DataFrame([
+                {"id": 1, "Primagaz_status": "NOK"},
+                {"id": 2, "Primagaz_status": "OK"},
+            ]).to_excel(ground_truth_path, index=False)
+            pd.DataFrame([
+                {"bottle_id": 1, "station_action": "FILL",
+                 "matching_status": "matched", "crossing_in_clip": True},
+                {"bottle_id": 2, "station_action": "FILL",
+                 "matching_status": "matched", "crossing_in_clip": True},
+            ]).to_csv(bottles_path, index=False)
+
+            evaluate(ground_truth_path, bottles_path, output_path)
+            workbook = load_workbook(output_path)
+            worksheet = workbook["Results"]
+            for cell in worksheet[2]:
+                self.assertEqual(cell.fill.fill_type, "solid")
+                self.assertEqual(cell.fill.fgColor.rgb, "FFFFC7CE")
+            for cell in worksheet[3]:
+                self.assertNotEqual(cell.fill.fgColor.rgb, "FFFFC7CE")
+            workbook.close()
 
 
 if __name__ == "__main__":

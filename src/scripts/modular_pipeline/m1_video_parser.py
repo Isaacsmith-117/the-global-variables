@@ -392,7 +392,7 @@ class VideoParser:
                         if ready:
                             lines.append(f"Station: {prediction['station_action'] or 'visual only'}")
                             lines.extend(prediction["decision_messages"])
-                    if args.ocr or getattr(args, "fast_ocr", None):
+                    if args.ocr:
                         reading = {"fields": prediction.get("ocr_fields", {})} if ready else None
                         lines.append(ocr_label(reading) if ready else "OCR: waiting for views")
                     x1, y1, x2, y2 = int(row.x1 * sx), int(row.y1 * sy), int(row.x2 * sx), int(row.y2 * sy)

@@ -1,12 +1,12 @@
 # Modular three-camera pipeline
 
-This folder contains the modular three-camera GASS pipeline. Run it from the repository as a package; DINO is the only visual classifier and is optional, so OCR-only or tracking-only runs do not require DINO model files.
+This folder contains the modular three-camera GASS pipeline. Run it from the repository as a package. DINO and OCR are both optional; OCR-only and tracking-only runs do not require DINO model files.
 
 ## Files
 
 - `m1_video_parser.py`: YOLO/ByteTrack tracking, crossing detection, global bottle matching, RGB crop extraction and `output.mp4` rendering.
 - `m2_classifier.py`: optional DINOv2-based visual classification and three-view voting.
-- `m3_ocr.py`: EasyOCR, optional field/PARSeq detection and tare/approval field selection.
+- `m3_ocr.py`: optional PP-OCRv6 field reading, retry handling and three-camera tare/year voting.
 - `orchestrator.py`: runs the three modules, combines their evidence, makes the final bottle decision and exports reports.
 - `pipeline_config.py`: camera, tracker, crop, rendering and OCR configuration.
 
@@ -22,10 +22,7 @@ With `--seconds` alone, tracking uses a prefix starting at frame zero, and the t
 --dino-reference <reference.npz>
 --dino-weights <dinov2-weights.pth>
 --dino-source <dinov2-source-folder>
---ocr
---ocr-fields <field-detector.pt>
---ocr-selection-config <config.json>
---fast-ocr <model-folder>
+--ocr <model-folder>
 --tracks-dir <track-csv-folder>
 --retrack
 --start-seconds <seconds>
@@ -40,15 +37,9 @@ Without `--camera-offsets`, the pipeline infers camera delays from the ordered c
 
 ## OCR
 
-Enable OCR with `--ocr`. It runs on each of the three matched camera crops. The first reader is EasyOCR (`easyocr==1.7.2`): `Reader(["en"])` detects text regions and recognizes their text across the whole crop. Before reading, the crop is EXIF-corrected, converted to grayscale, contrast-enhanced with OpenCV CLAHE and enlarged 2× when its largest dimension is below 1000 pixels. The output retains text, confidence scores and crop-relative boxes.
+OCR is optional. Pass `--ocr path/to/fast-ocr` to load the prepared model bundle, which contains the field detector and PP-OCRv6 recognizer. The reader locates tare/date fields in all three matched camera crops, reads the regions, and retries uncertain values with contrast and rotation. It combines independent camera readings for each field. Tare values must be 5–25 kg and approval years 2000–2040. A missing `--ocr` means no OCR inference; with DINO enabled, visual OK alone leaves the station action empty rather than authorizing FILL.
 
-Without `--ocr-fields`, OCR only returns these general text readings. It does not know which text means tare or approval date, so it creates no selected tare/date fields; OCR alone cannot supply the field evidence needed for final clearance.
-
-With `--ocr-fields path/to/field-detector.pt`, the pipeline additionally loads a YOLO field detector through Ultralytics. Its trained class labels identify regions such as `tare_kg` and `approval_until_date`. Each detected region is padded and read by EasyOCR and by PARSeq, a pretrained text-recognition model loaded through docTR (`python-doctr==1.1.0`; its weights are downloaded on first use). Whole-crop EasyOCR readings whose centers fall inside a detected field are also considered, helping recover a value when region-level recognition misses it. This option needs the field-detector checkpoint; it is separate from both the bottle detector and visual-classifier models.
-
-The selection code in `m3_ocr.py` parses only complete, unambiguous numeric spans. It checks tare values against 5–25 kg and approval dates against years 2000–2040, then combines OCR confidence, field-detection confidence, agreement between EasyOCR and PARSeq, and a configured margin between competing values. Scores are ranking heuristics, not probabilities. The default thresholds are defined in `pipeline_config.py`; they are null, so supply configured thresholds with `--ocr-selection-config path/to/config.json` for candidates to be accepted. Selected fields can be `accepted`, `missing`, `out_of_range`, `unconfigured`, `unscored`, `low_confidence` or `ambiguous`; only accepted, plausible values qualify for the final decision.
-
-Install all project and OCR dependencies from `requirements.txt`. The field detector additionally requires Ultralytics, included there.
+The OCR call runs synchronously without a per-bottle deadline. `inspection_seconds` reports the elapsed time for crop retrieval, classification, OCR and the final decision; it is a measurement, not a timeout. Install all project dependencies from `requirements.txt`.
 
 ## DINO visual classifier
 
@@ -59,39 +50,35 @@ Place the fitted reference bundle, the `dinov2_vits14_pretrain.pth` backbone and
 The workshop used a reference fitted on 63 visually OK bottles from recording `14_55`. The team bundle has SHA-256 `8cba14702b53215afd6b259db4ed660d4512199ee03ec5aa7e0fa358e756a4db`. If you have that bundle, go straight to the video command. To build one, prepare a CSV with columns `bottle_id,visual_label,front,back_left,back_right`. Use one row per physical bottle, at least 63 distinct development bottles with `visual_label=OK`, and three tight camera crop paths per row. Relative paths are resolved from the CSV directory.
 
 ```powershell
-python -m src.scripts.helpers.fit_dino_reference --manifest data/reviewed_ok.csv --weights data/models/dinov2_vits14_pretrain.pth --source-dir data/models/dinov2 --output data/models/dino-reference.npz --device cpu
+python -m src.scripts.helpers.fit_dino_reference --manifest data/reviewed_ok.csv --weights src/models/dinov2_vits14_pretrain.pth --source-dir src/models/dinov2 --output src/models/dino-reference.npz --device cpu
 ```
 
 For a video run, the pipeline infers offsets when the camera crossing sequences align unambiguously. Add `--camera-offsets 0 $rightOffset $frontOffset` if inference fails or produces incorrect matching. Here `--weights` selects the bottle detector and `--dino-weights` selects the DINO visual encoder. DINO is enabled only when all three DINO resource flags are supplied; omit all three for OCR-only or tracking-only runs.
 
 ```powershell
-python -m src.scripts.modular_pipeline.orchestrator --weights data/models/detector.pt --videos back_left.mp4 back_right.mp4 front.mp4 --dino-reference data/models/dino-reference.npz --dino-weights data/models/dinov2_vits14_pretrain.pth --dino-source data/models/dinov2 --device cpu --output src/runs/dino --no-display
+python -m src.scripts.modular_pipeline.orchestrator --weights src/models/detector_weights.pt --videos back_left.mp4 back_right.mp4 front.mp4 --dino-reference src/models/dino-reference.npz --dino-weights src/models/dinov2_vits14_pretrain.pth --dino-source src/models/dinov2 --device cpu --output src/runs/dino --no-display
 ```
 
-For station decisions, add `--fast-ocr data/models/fast-ocr --inspection-year YYYY` to read the tare and approval year, or use `--ocr` with the existing EasyOCR reader and its field settings. With OCR disabled, a visual OK alone does not authorize FILL; the station action remains empty.
+For station decisions, add `--ocr src/models/fast-ocr --inspection-year YYYY` to read the tare and approval year. With OCR disabled, a visual OK alone does not authorize FILL; the station action remains empty.
 
 Per-bottle `inspection_seconds` starts after matching, just before the runner seeks and decodes the three crop frames. It includes crop extraction, the warmed classifier, optional OCR and the station decision. Model startup, tracking, waiting for cameras, rendering and physical actuation are outside this timer.
 
-## Fast OCR
+## OCR model bundle
 
-Add `--fast-ocr data/models/fast-ocr` to the video command to read tare and approval year. It works with optional DINO visual classification or on its own. For DINO station decisions, also pass `--inspection-year YYYY`. The existing `--ocr` flag selects EasyOCR and accepts the existing field and selection options.
-
-Install the runtime and point the flag at your prepared model folder.
+The same optional OCR flag works with DINO or without a visual classifier. For DINO station decisions, also pass `--inspection-year YYYY`. Users can prepare the bundle once, then pass its directory to `--ocr`.
 
 ```sh
 python -m pip install -r requirements.txt
-python -m src.scripts.modular_pipeline.orchestrator --videos back_left.mp4 back_right.mp4 front.mp4 --fast-ocr data/models/fast-ocr --output src/runs/fast-ocr --no-display
+python -m src.scripts.modular_pipeline.orchestrator --videos back_left.mp4 back_right.mp4 front.mp4 --ocr src/models/fast-ocr --output src/runs/ocr --no-display
 ```
 
 To build the folder once, use the team's November 19 YOLOv8n **OCR field detector** (`yolov8n-ocr-20261119-141939/weights/best.pt`) and the original small recognizer. The builder checks both input hashes. The resulting folder can be copied to the machine running the inspection. [Download the pinned PP-OCRv6 recognizer](https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx)
 
 ```sh
-python -m src.scripts.helpers.prepare_fast_ocr_models --field-weights path/to/ocr-field/weights/best.pt --recognizer path/to/PP-OCRv6_rec_small.onnx --output data/models/fast-ocr
+python -m src.scripts.helpers.prepare_fast_ocr_models --field-weights path/to/ocr-field/weights/best.pt --recognizer path/to/PP-OCRv6_rec_small.onnx --output src/models/fast-ocr
 ```
 
-The reader locates the two stamps in all three views and retries uncertain text with contrast and rotation. It combines camera readings independently for each field. ONNX Runtime selects Core ML on supported Macs and CPU elsewhere. `predictions.json` records the OCR backend, per-camera readings and field selections.
-
-Fast OCR shares a 2.85-second budget with frame retrieval and visual inspection, starting after camera matching. If the time runs out, it reports `timeout` for both fields and the DINO station sends the bottle for manual review. Models warm up before the first inspection. Time spent waiting for cameras, tracking and physical actuation is outside this budget.
+The reader locates the two stamps in all three views and retries uncertain text with contrast and rotation. It combines camera readings independently for each field. ONNX Runtime selects Core ML on supported Macs and CPU elsewhere. Models warm up before inspection begins. The JSON output includes per-camera readings, field selections and the OCR bundle path.
 
 ## Final decision
 
@@ -101,9 +88,9 @@ The orchestrator combines evidence with this minimal policy:
 - Missing or uncertain OCR or visual evidence produces `INCOMPLETE`.
 - A visual `OK`, accepted tare and valid approval year produce final `OK`.
 
-The [standalone reread comparison](../compare_second_reads.py) evaluates targeted EasyOCR/PARSeq rereads from saved development caches. The workshop benchmark uses fast OCR.
+The [standalone reread comparison](../compare_second_reads.py) is a separate legacy evaluation tool; the modular pipeline uses the prepared PP-OCRv6 bundle exclusively.
 
-Both readers use the same tare range (5–25 kg) and approval-year range (2000–2040). Out-of-range saved candidates remain in the evidence and cannot qualify. Pass the recording year with `--inspection-year` for DINO station decisions. Without it, the station cannot verify approval and sends the bottle for review. The legacy status display defaults to the current year.
+The modular reader uses the tare range (5–25 kg) and approval-year range (2000–2040). Out-of-range saved candidates remain in the evidence and cannot qualify. Pass the recording year with `--inspection-year` for DINO station decisions. Without it, the station cannot verify approval and sends the bottle for review. The legacy status display defaults to the current year.
 
 ## Outputs
 
@@ -122,20 +109,25 @@ The output panel also contains a growing `BOTTLE INSPECTIONS (newest first)` tab
 Use `gt_evaluate.py` to copy the ground truth into `results.xlsx` and place the best matching bottle data beside each row:
 
 ```powershell
-python src/scripts/modular_pipeline/gt_evaluate.py --bottles src/runs/modular_pipeline/bottles.csv --ground-truth ground_truth.xlsx --output src/runs/modular_pipeline/results.xlsx
+python src/scripts/modular_pipeline/gt_evaluator.py --bottles src/runs/modular_pipeline/bottles.csv --ground-truth ground_truth.xlsx --output src/runs/modular_pipeline/results.xlsx
 ```
 
-The exporter matches unique sequences across the workbook first, then unique bottle IDs. A timestamp can link the remaining rows when each row has only one compatible counterpart within `--time-tolerance` seconds (default 3). FPS comes from the sibling `predictions.json` or `--fps`. Unmatched predictions appear below the reference rows. Prediction columns have the suffix `_prediction` and green backgrounds.
+The exporter matches unique sequences across the workbook first, then unique bottle IDs. A timestamp can link the remaining rows when each row has only one compatible counterpart within `--time-tolerance` seconds (default 3). FPS comes from the sibling `predictions.json` or `--fps`. Unmatched predictions appear below the reference rows. Prediction columns have the suffix `_prediction` and green backgrounds. A full row is highlighted red when a matched, in-clip bottle was marked NOK by the operator (pushed) but the station action was FILL.
 
 The lecturer’s `classification` describes visible condition, `year` records approval and `tarra` records the tare read from video. `Primagaz_status` records the operator’s selection. `Pr_Tare_KG` and `Pr_tare_gram` come from the filling carousel.
 
-The workbook opens on **Metrics**. It reports the three Workshop 8 scores and the counts behind them.
+The workbook opens on **Metrics** and keeps a compact summary: the first three rows are the Workshop 8 scores, followed by station-action counts and separate Primagaz and lecturer push-catch ratios.
 
 | Metric | Calculation |
 | --- | --- |
 | Observed dangerous fills | Number of linked `FILL` actions with predicted tare at least 500 g above lecturer `tarra`, divided by every presented reference bottle. Inspect the unknown and unmatched counts alongside this percentage. Exactly +500 g counts as dangerous and is reported separately. |
 | PUSH F3 | Compare `station_action` (PUSH/FILL) with `Primagaz_status` (NOK/OK). Score paired, known actions as `10 × TP / (10 × TP + 9 × FN + FP)`, with PUSH as positive. |
 | Tare RMSE in grams | Truncate both the AI and lecturer tare to one decimal place in kilograms, then compute the root mean squared difference in grams. For example, 10.68 kg becomes 10.6 kg. This includes bottles the station pushed. Blanks and uncertain values such as `15.6?` are excluded. |
+| Bottles predicted FILL | Count of eligible matched, in-clip passages whose `station_action` is FILL. |
+| Bottles predicted PUSH | Count of eligible matched, in-clip passages whose `station_action` is PUSH. |
+| Bottles predicted INCOMPLETE | Count of eligible matched, in-clip passages whose final predicted `status` is INCOMPLETE. This may overlap with PUSH because the station can PUSH an incomplete inspection for manual review. |
+| Primagaz pushes caught | `operator NOK` passages for which the station chose PUSH / all operator NOK passages among eligible matched, in-clip bottles. Displayed as `caught / total`, for example `12 / 18`. |
+| Lecturer pushes caught | Ground-truth `classification=NOK` passages for which the station chose PUSH / all `classification=NOK` passages among eligible matched, in-clip bottles. Displayed as `caught / total`. |
 
 The scorer uses synchronized passages inside the recorded clip. A partial camera crossing or a prediction prepared outside the clip contributes no station decision or tare error. A bottle pushed because OCR failed still counts as a PUSH. When the CSV includes `tare_status`, only `accepted` readings contribute a tare value. Older exports without these metadata columns use the evidence available. The safety percentage always uses the full count of presented reference bottles.
 

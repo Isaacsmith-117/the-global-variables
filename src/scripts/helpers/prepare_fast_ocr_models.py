@@ -12,7 +12,7 @@ from onnx import numpy_helper
 import onnxruntime as ort
 from ultralytics import YOLO
 
-from src.scripts.modular_pipeline.fast_ocr_models import BATCH, HEIGHT, NATIVE_WIDTHS, SIDE
+from src.scripts.modular_pipeline.ocr_init import BATCH, HEIGHT, NATIVE_WIDTHS, SIDE
 
 # Original project field detector and RapidAI/RapidOCR v3.10.0 PP-OCRv6_rec_small.onnx.
 FIELD_SHA = "8a713525fedaef0a08a8d1953d441690a1475550e5a0d2af66b0c7ac61ebd2d5"

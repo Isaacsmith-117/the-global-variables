@@ -2,7 +2,6 @@
 
 import argparse
 import json
-from contextlib import closing, nullcontext
 from datetime import date
 from functools import partial
 from pathlib import Path
@@ -13,9 +12,8 @@ import pandas as pd
 from PIL import Image
 
 from .m1_video_parser import VideoParser, match_crossings
-from .m3_ocr import BottleOCR, load_selection, plausible_value, select_fields
+from .m3_ocr import BottleOCR, plausible_value
 from .m2_classifier import DinoBottleClassifier
-from .timed_ocr import TimedOCR
 from .pipeline_config import (
     DEFAULT_VIDEOS, DEVICE_CHOICES,
     PROJECT_ROOT, RUNS_DIR, VIDEO_CAMERAS,
@@ -39,7 +37,7 @@ DEFAULT_VIDEOS = [
 
 
 def inspect_crossings(classifier, captures, tracks, events, offsets, start, end, ocr=None,
-                      *, passages=None, include_outside=False, finalize=None, fast_ocr=None):
+                      *, passages=None, include_outside=False, finalize=None):
     """Inspect the same chronological crossing records that supply the overlay IDs."""
     if passages is None:
         passages = match_crossings(events, offsets)
@@ -98,16 +96,13 @@ def inspect_crossings(classifier, captures, tracks, events, offsets, start, end,
                 else:
                     result["status"] = "NOT_CHECKED"
                 result["crops"] = boxes
-                if fast_ocr is not None:
-                    result.update(fast_ocr.inspect(crops, boxes, started))
-                elif ocr is not None:
-                    result["ocr"] = {camera: ocr.read(image) for camera, image in crops.items()}
-                    result["ocr_fields"] = select_fields(result["ocr"], ocr.selection, boxes)
+                if ocr is not None:
+                    result["ocr"], result["ocr_fields"] = ocr.read_bottle(crops, boxes)
             else:
                 result["error"] = "Could not read three usable crops."
         if finalize is not None:
             result.update(finalize(result))
-        if finalize is not None or fast_ocr is not None:
+        if finalize is not None or ocr is not None:
             result["inspection_seconds"] = perf_counter() - started
         predictions[bottle_id] = result
     return predictions
@@ -231,7 +226,7 @@ def export_bottle_csv(output, predictions, *, dino=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Full three-camera modular GASS pipeline.")
     parser.add_argument("--weights", type=Path,
-                        default=PROJECT_ROOT / "src" / "models" / "cosminCloud101Epochs.pt")
+                        default=PROJECT_ROOT / "src" / "models" / "detector_weights.pt")
     parser.add_argument("--videos", type=Path, nargs=3, default=DEFAULT_VIDEOS,
                         help="Three videos ordered back_left back_right front")
     parser.add_argument("--output", type=Path, default=RUNS_DIR / "modular_pipeline")
@@ -242,12 +237,8 @@ def main(argv=None):
                         help="Calibrated crossing offsets in frames relative to back_left (zero).")
     parser.add_argument("--inspection-year", type=int,
                         help="Recording year for approval checks. DINO needs this year to authorize FILL.")
-    readers = parser.add_mutually_exclusive_group()
-    readers.add_argument("--ocr", action="store_true", help="Use the existing EasyOCR reader.")
-    readers.add_argument("--fast-ocr", type=Path, metavar="MODEL_DIR",
-                         help="Use the small PP-OCRv6 reader for tare and approval year.")
-    parser.add_argument("--ocr-fields", type=Path)
-    parser.add_argument("--ocr-selection-config", type=Path)
+    parser.add_argument("--ocr", type=Path, metavar="MODEL_DIR",
+                        help="Use the prepared PP-OCRv6 model directory for tare and approval year.")
     parser.add_argument("--tracks-dir", type=Path)
     parser.add_argument("--device", choices=DEVICE_CHOICES, default="auto")
     parser.add_argument("--start-seconds", type=float, default=0)
@@ -269,19 +260,13 @@ def main(argv=None):
     if dino and (args.start_seconds < 0 or (args.seconds is not None and args.seconds <= 0)):
         parser.error("Start must be nonnegative and clip duration must be positive.")
 
-    if (args.ocr_fields or args.ocr_selection_config) and not args.ocr:
-        raise SystemExit("--ocr-fields and --ocr-selection-config require --ocr.")
-    if args.fast_ocr and not args.fast_ocr.is_dir():
-        parser.error(f"Fast OCR model directory missing: {args.fast_ocr}")
-    ocr_enabled = args.ocr or args.fast_ocr is not None
+    if args.ocr and not args.ocr.is_dir():
+        parser.error(f"OCR model directory missing: {args.ocr}")
+    ocr_enabled = args.ocr is not None
 
     device = select_device() if args.device == "auto" else args.device
-    try:
-        selection = load_selection(args.ocr_selection_config) if args.ocr else None
-    except (OSError, ValueError) as error:
-        raise SystemExit(str(error)) from error
 
-    optional = [path for path in (args.ocr_fields, args.dino_reference, args.dino_weights) if path]
+    optional = [path for path in (args.dino_reference, args.dino_weights) if path]
     for path in [args.weights, *args.videos, *optional]:
         if not path.is_file():
             raise SystemExit(f"File missing: {path}")
@@ -290,14 +275,14 @@ def main(argv=None):
     if any((args.output / name).exists() for name in ("output.mp4", "predictions.json", "bottles.csv")):
         raise SystemExit("Output already exists; choose a new --output folder.")
 
-    fast_ocr = None
-    if args.fast_ocr:
+    ocr = None
+    if args.ocr:
         try:
-            fast_ocr = TimedOCR.from_directory(args.fast_ocr)
+            ocr = BottleOCR.from_directory(args.ocr)
         except ModuleNotFoundError as error:
             if error.name != "onnxruntime":
                 raise
-            raise SystemExit("Install requirements-ocr-fast.txt in this Python environment.") from error
+            raise SystemExit("Install requirements.txt in this Python environment.") from error
         except (OSError, ValueError) as error:
             raise SystemExit(str(error)) from error
 
@@ -307,21 +292,11 @@ def main(argv=None):
                                     device, max_seconds=prefix_seconds,
                                     camera_offsets=args.camera_offsets)
     predictor = None
-    ocr = None
-
     if dino:
         if device == "cpu":
             torch.set_num_threads(2)
         predictor = DinoBottleClassifier(args.dino_reference, args.dino_weights, args.dino_source, device=device)
         predictor.warmup()
-
-    if args.ocr:
-        try:
-            ocr = BottleOCR(device, args.ocr_fields, selection)
-        except ModuleNotFoundError as error:
-            if error.name not in ("easyocr", "doctr"):
-                raise
-            raise SystemExit("Install requirements-ocr.txt in this Python environment.") from error
 
     start = prepared["start"]
     start = max(start, round(args.start_seconds * prepared["fps"]))
@@ -337,11 +312,10 @@ def main(argv=None):
         finalize = partial(make_final_decision, current_year=args.inspection_year,
                            ocr_enabled=ocr_enabled, station_mode=True) if dino else None
         started = perf_counter()
-        with closing(fast_ocr) if fast_ocr is not None else nullcontext():
-            predictions = inspect_crossings(predictor, prepared["captures"], prepared["tracks"],
-                                            prepared["events"], prepared["offsets"], start, end, ocr,
-                                            passages=prepared["passages"], finalize=finalize, fast_ocr=fast_ocr,
-                                            include_outside=args.start_seconds == 0 and args.seconds is None)
+        predictions = inspect_crossings(predictor, prepared["captures"], prepared["tracks"],
+                                        prepared["events"], prepared["offsets"], start, end, ocr,
+                                        passages=prepared["passages"], finalize=finalize,
+                                        include_outside=args.start_seconds == 0 and args.seconds is None)
         inspection_elapsed = perf_counter() - started
         print(f"Prepared {len(predictions)} bottle results.", flush=True)
 
@@ -362,15 +336,12 @@ def main(argv=None):
         "offsets": prepared["offsets"], "start_frame": start, "end_frame": final_end,
         "requested_end_frame": end,
         "fps": prepared["fps"], "status_scope": "visual", "ocr_enabled": ocr_enabled,
-        "ocr_fields": str(args.ocr_fields) if args.ocr_fields else None,
-        "ocr_selection": selection,
         "counts": inspect_counts(predictions, final_end - 1, start) if predictor is not None else None,
         "predictions": list(predictions.values()),
         "mode": "modular three-module pipeline",
     }
-    if fast_ocr is not None:
-        summary.update(ocr_reader="ppocr_v6_small", ocr_model_dir=str(args.fast_ocr),
-                       ocr_backend=fast_ocr.reader.models.backend, ocr_budget_seconds=fast_ocr.budget_seconds)
+    if ocr is not None:
+        summary["ocr_model_dir"] = str(args.ocr)
     if dino:
         summary.update(dino_reference=str(args.dino_reference),
                        dino_weights=str(args.dino_weights), dino_source=str(args.dino_source),

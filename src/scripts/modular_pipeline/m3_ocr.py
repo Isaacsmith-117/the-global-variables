@@ -1,352 +1,240 @@
-"""Standalone OCR and OCR-field selection for the modular pipeline."""
+"""YOLO field localization and small PP-OCRv6 text recognition on bottle crops."""
 
-import argparse
-from copy import deepcopy
+from collections import defaultdict
 from datetime import date
-import json
-from pathlib import Path
 import re
+import unicodedata
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
 
-from .pipeline_config import (
-    OCR_ENLARGE_BELOW, OCR_FIELDS, OCR_PAD, OCR_PROPOSAL_CONFIDENCE,
-    OCR_SCALE, OCR_SELECTION_CONFIG,
-)
+from .pipeline_config import CAMERA_INSPECTION_ORDER, OCR_FIELDS, OCR_PAD, TARE_TOLERANCE_KG
+
 
 NUMERIC = re.compile(r"[0-9]+(?:\s*[.,/-]\s*[0-9]+)*")
-NUMBER_EDGES = tuple(".,/+-")
-TARE_LABELS = {"t", "tw", "tara", "tarra", "tare"}
-WEIGHT_LABEL = re.compile(r"\b(?:tw|tara|tarra|tare|netto|net|butaan|propaan|butane|propane)\b", re.I)
-LIMITS = {"min_field_confidence", "min_ocr_confidence", "min_margin"}
+DECIMAL = re.compile(r"(?<![\d.,])([0-9]{1,2}[.,][0-9]{1,2})(?![\d.,])")
+STAMP_DECIMAL = re.compile(r"(?<![\d.,:])([0-9]{1,2}[:;][0-9]{1,2})(?![\d.,:])")
+YEAR = re.compile(r"(?<!\d)(20[0-9]{2})(?!\d)")
+TARE_LABEL = re.compile(r"(?:TARR?A|TARE|TW)[:=]?[+-]?$")
+OTHER_WEIGHT = re.compile(r"(?:NETT?O?|PROPAAN|BUTAAN|PROPANE?|BUTANE?)[:=]?$")
+TARE_RANGE_KG = (5.0, 25.0)
 MIN_DATE_YEAR = 2000
 MAX_DATE_YEAR = 2040
-TARE_RANGE_KG = (5.0, 25.0)
-
-
-def load_selection(path=None):
-    config = (json.loads(Path(path).read_text(encoding="utf-8"))
-              if path is not None else deepcopy(OCR_SELECTION_CONFIG))
-    if not isinstance(config, dict) or set(config) != {"alpha", "fields"} or not unit_score(config["alpha"]):
-        raise ValueError("Selection config needs alpha in [0, 1] and fields.")
-    if not isinstance(config["fields"], dict) or not config["fields"]:
-        raise ValueError("Selection config needs at least one field.")
-    for name, limits in config["fields"].items():
-        if (not name.endswith(("_kg", "_date")) or not isinstance(limits, dict)
-                or set(limits) != LIMITS
-                or any(value is not None and not unit_score(value) for value in limits.values())):
-            raise ValueError("Invalid selection limits for the OCR field.")
-    if set(config["fields"]) != set(OCR_FIELDS):
-        raise ValueError("Standalone OCR selection must contain tare_kg and approval_until_date.")
-    return config
-
-
-def parse_candidates(field, text):
-    """Keep whole numeric spans; never recover a valid fragment of malformed text."""
-    candidates = []
-    previous_end = 0
-    for match in NUMERIC.finditer(text):
-        before, after = text[:match.start()], text[match.end():]
-        context = text[previous_end:match.start()]
-        previous_end = match.end()
-        if before.rstrip().endswith(NUMBER_EDGES) or after.lstrip().startswith(NUMBER_EDGES):
-            continue
-        raw = re.sub(r"\s+", "", match.group())
-        value = None
-        if field.endswith("_kg") and re.fullmatch(r"\d{1,2}(?:[.,]\d{1,2})?", raw):
-            attached_label = re.search(r"[a-z]+$", before, re.I)
-            if after[:1].isalpha() and not re.match(r"kg\b", after, re.I):
-                continue
-            labels = WEIGHT_LABEL.findall(context)
-            label = attached_label.group().lower() if attached_label else (labels[-1].lower() if labels else None)
-            if label and label not in TARE_LABELS:
-                continue
-            if re.match(r"\s*(?:l\b|lit(?:er|re))", after, re.I):
-                continue
-            if not label and re.match(r"\s*(?:kg\s+)?net(?:to)?\b", after, re.I):
-                continue
-            value = float(raw.replace(",", ".")) or None
-            if value is not None and not TARE_RANGE_KG[0] <= value <= TARE_RANGE_KG[1]:
-                continue
-        elif field.endswith("_date"):
-            if before[-1:].isalnum() or after[:1].isalnum() or re.search(r"\bun\s*$", before, re.I):
-                continue
-            parts = re.split(r"[/.-]", raw)
-            try:
-                if len(parts) == 1 and re.fullmatch(r"(?:19|20)\d{2}", raw):
-                    value = raw
-                elif len(parts) == 2:
-                    year, month = parts if len(parts[0]) == 4 else parts[::-1]
-                    if len(year) in (2, 4) and 1 <= len(month) <= 2:
-                        year = int(year)
-                        if year < 100:
-                            year += 1900 if year >= 50 else 2000
-                        date(year, int(month), 1)
-                        if 1900 <= year <= 2099:
-                            value = f"{year}-{int(month):02d}"
-                elif re.fullmatch(r"(?:19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}", raw):
-                    value = date.fromisoformat(raw).isoformat()
-            except ValueError:
-                pass
-            if value is not None and not MIN_DATE_YEAR <= int(value[:4]) <= MAX_DATE_YEAR:
-                value = None
-        if value is not None:
-            candidates.append({"value": value, "start": match.start(), "end": match.end(),
-                               "value_text": match.group()})
-    return candidates
 
 
 def parse_value(field, text):
-    """Return only an unambiguous normalized value."""
-    values = {candidate["value"] for candidate in parse_candidates(field, text)}
+    """Return one normalized, unambiguous tare or approval date/year."""
+    values = set()
+    if field == "tare_kg":
+        for match in DECIMAL.finditer(text):
+            value = float(match[1].replace(",", "."))
+            if TARE_RANGE_KG[0] <= value <= TARE_RANGE_KG[1]:
+                values.add(value)
+        if not values and re.fullmatch(r"\s*\d{1,2}\s*", text):
+            value = float(text)
+            if TARE_RANGE_KG[0] <= value <= TARE_RANGE_KG[1]:
+                values.add(value)
+    elif field == "approval_until_date":
+        for match in NUMERIC.finditer(text):
+            raw = re.sub(r"\s+", "", match.group())
+            try:
+                if re.fullmatch(r"(?:19|20)\d{2}", raw):
+                    value = raw
+                elif re.fullmatch(r"(?:19|20)\d{2}-\d{2}-\d{2}", raw):
+                    value = date.fromisoformat(raw).isoformat()
+                else:
+                    parts = re.split(r"[/.-]", raw)
+                    if len(parts) != 2:
+                        continue
+                    year, month = parts if len(parts[0]) == 4 else parts[::-1]
+                    year = int(year)
+                    if year < 100:
+                        year += 1900 if year >= 50 else 2000
+                    date(year, int(month), 1)
+                    value = f"{year}-{int(month):02d}"
+                if MIN_DATE_YEAR <= int(value[:4]) <= MAX_DATE_YEAR:
+                    values.add(value)
+            except ValueError:
+                continue
     return next(iter(values)) if len(values) == 1 else None
 
 
-def unit_score(value):
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and 0 <= value <= 1)
-
-
 def plausible_value(field, value):
-    """Validate a normalized OCR field value."""
-    if field.endswith("_kg"):
+    """Check normalized values before they can qualify for station clearance."""
+    if field == "tare_kg":
         return type(value) in (int, float) and TARE_RANGE_KG[0] <= value <= TARE_RANGE_KG[1]
-    if field.endswith("_date"):
+    if field == "approval_until_date":
         return value is not None and parse_value(field, str(value)) == str(value)
     return False
 
 
-def select_fields(views, config, provenance=None):
-    """Gate observations, group equal values, then rank by the best eligible observation."""
-    selected = {}
-    for field, limits in config["fields"].items():
-        configured = all(value is not None for value in limits.values())
-        groups = {}
-        for view_name, view in views.items():
-            for candidate in view["candidates"]:
-                if candidate["field"] != field or candidate["value"] is None:
+def _number(text, field):
+    """Read a printed decimal or year. Reject conflicting values within one patch."""
+    text = unicodedata.normalize("NFKC", text).upper().replace(" ", "").replace("·", ".")
+    malformed_dates = []
+    if field == "approval_until_date":
+        malformed_dates = [token.span() for token in NUMERIC.finditer(text)
+                           if not token.group().isdigit() and parse_value(field, token.group()) is None]
+    for pattern in ((DECIMAL, STAMP_DECIMAL) if field == "tare_kg" else (YEAR,)):
+        found = {}
+        for match in pattern.finditer(text):
+            before, after = text[:match.start()], text[match.end():]
+            labeled = bool(TARE_LABEL.search(before) or re.match(r"K[G6]", after))
+            if field == "tare_kg":
+                if OTHER_WEIGHT.search(before) or after.startswith(("L", "BAR")):
                     continue
-                field_score, text_score = candidate["field_confidence"], candidate["ocr_confidence"]
-                if any(score is not None and not unit_score(score) for score in (field_score, text_score)):
-                    raise ValueError("Candidate confidence must be finite and in [0, 1].")
-                scored = field_score is not None and text_score is not None
-                score = field_score ** config["alpha"] * text_score ** (1 - config["alpha"]) if scored else None
-                observation = {**candidate, "view": view_name, "score": score}
-                if provenance is not None:
-                    crop = provenance[view_name]
-                    observation.update(camera=view_name, frame=crop["frame"], track_id=crop["track_id"],
-                                       bottle_box=crop["box"])
-                if "image_path" in view:
-                    observation["image_path"] = view["image_path"]
-                groups.setdefault(candidate["value"], []).append(observation)
-        alternatives = []
-        for value, observations in groups.items():
-            supporting_engines = {
-                candidate.get("engine", "easyocr") for candidate in observations
-                if not configured or (candidate["field_confidence"] is not None
-                                      and candidate["field_confidence"] >= limits["min_field_confidence"])
-            }
-            agreed = len(supporting_engines) > 1
-            plausible = plausible_value(field, value)
-            for candidate in observations:
-                candidate["qualified"] = (
-                    plausible and configured and candidate["score"] is not None
-                    and candidate["field_confidence"] >= limits["min_field_confidence"]
-                    and (agreed or candidate["ocr_confidence"] >= limits["min_ocr_confidence"])
-                )
-            observations.sort(
-                key=lambda candidate: (
-                    candidate["qualified"],
-                    candidate["score"] if candidate["score"] is not None else -1,
-                ),
-                reverse=True,
-            )
-            best = observations[0]
-            alternatives.append({
-                "value": value,
-                "score": best["score"],
-                "qualified": best["qualified"],
-                "agreed": agreed,
-                "support_views": sorted({candidate["view"] for candidate in observations}),
-                "observations": observations,
-            })
-            if not plausible:
-                alternatives[-1]["rejection_reason"] = "out_of_range"
-        alternatives.sort(
-            key=lambda candidate: (
-                candidate["qualified"],
-                candidate["agreed"],
-                candidate["score"] if candidate["score"] is not None else -1,
-            ),
-            reverse=True,
-        )
-        eligible = [candidate for candidate in alternatives if candidate["qualified"]]
-        rivals = [candidate for candidate in eligible[1:] if candidate["agreed"] == eligible[0]["agreed"]]
-        margin = eligible[0]["score"] - rivals[0]["score"] if rivals else None
-        if not alternatives:
-            status = "missing"
-        elif all(candidate.get("rejection_reason") == "out_of_range" for candidate in alternatives):
-            status = "out_of_range"
-        elif not configured:
-            status = "unconfigured"
-        elif not any(candidate["score"] is not None for candidate in alternatives):
-            status = "unscored"
-        elif not eligible:
-            status = "low_confidence"
-        elif margin is not None and (margin <= 0 or margin < limits["min_margin"]):
+                if not TARE_LABEL.search(before) and re.match(r"(?:K[G6])?NET", after):
+                    continue
+                if pattern is STAMP_DECIMAL and not labeled:
+                    continue
+                value = float(re.sub(r"[,;:]", ".", match[1]))
+            else:
+                if before.endswith("UN") or (re.search(r"[A-Z]$", before) and after[:1].isalpha()):
+                    continue
+                if any(start <= match.start() < end for start, end in malformed_dates):
+                    continue
+                value = match[1]
+            if plausible_value(field, value):
+                found[value] = found.get(value, False) or labeled
+        if found:
+            if len(found) == 1:
+                value, labeled = next(iter(found.items()))
+                return value, labeled, pattern is STAMP_DECIMAL
+            break
+    return None, False, False
+
+
+def _evidence_score(row):
+    return row["ocr_confidence"] + .14 * row["labeled"] + .10 * row["field_confidence"]
+
+
+def _select(readings, field, mode):
+    """Rank distinct values. Only independent cameras and distinct transforms earn bonuses."""
+    groups = defaultdict(list)
+    for row in readings:
+        if row["field"] != field or row["value"] is None:
+            continue
+        if mode == "raw" and row["method"] != "raw":
+            continue
+        if mode == "screen" and row["stamp_punctuation"]:
+            continue
+        groups[row["value"]].append(row)
+    alternatives = []
+    for value, rows in groups.items():
+        eligible = [row for row in rows if row["ocr_confidence"] >= .5
+                    and (mode == "screen" or row["field_confidence"] >= .10)]
+        if not eligible:
+            continue
+        cameras = sorted({row["view"] for row in eligible})
+        labeled = any(row["labeled"] for row in eligible)
+        strong = max(row["ocr_confidence"] for row in eligible) >= .85
+        if mode == "supported" and len(cameras) == 1 and not (strong or (field == "tare_kg" and labeled)):
+            continue
+        modes = len({row["method"] for row in eligible})
+        eligible.sort(key=_evidence_score, reverse=True)
+        score = _evidence_score(eligible[0]) + .36 * (len(cameras) - 1) + .08 * (modes - 1)
+        alternatives.append(dict(value=value, score=score, support_views=cameras, observations=eligible))
+
+    alternatives.sort(key=lambda alternative: (alternative["score"], alternative["value"]), reverse=True)
+    best = alternatives[0] if alternatives else None
+    status = "accepted" if best else ("low_confidence" if groups else "missing")
+    margin = best["score"] - alternatives[1]["score"] if len(alternatives) > 1 else None
+    if margin is not None and margin < .075:
+        close = [alternative for alternative in alternatives if best["score"] - alternative["score"] < .075]
+        values = [alternative["value"] for alternative in close]
+        cameras = {camera for alternative in close for camera in alternative["support_views"]}
+        if (field != "tare_kg" or mode == "screen" or len(cameras) < 2
+                or max(values) - min(values) > TARE_TOLERANCE_KG + 1e-9):
             status = "ambiguous"
-        else:
-            status = "accepted"
-        selected[field] = {
-            "value": eligible[0]["value"] if status == "accepted" else None,
-            "status": status,
-            "margin": margin,
-            "best": alternatives[0]["observations"][0] if alternatives else None,
-            "alternatives": alternatives,
-        }
-    return selected
+    return dict(status=status, value=best["value"] if status == "accepted" else None, margin=margin,
+                best=best["observations"][0] if best else None, alternatives=alternatives)
 
 
-def field_candidates(field, readings, indices, box, confidence, source):
-    text, spans = "", []
-    for index in indices:
-        token = readings[index]
-        start = len(text)
-        text += token["text"] + " "
-        spans.append((start, len(text) - 1, index))
-    candidates = []
-    for parsed in parse_candidates(field, text):
-        used = [index for start, end, index in spans if start < parsed["end"] and end > parsed["start"]]
-        points = np.concatenate([readings[index]["box"] for index in used])
-        candidates.append({"field": field, "value": parsed["value"], "value_text": parsed["value_text"],
-                           "text": text.strip(), "box": box,
-                           "value_box": [*points.min(axis=0).tolist(), *points.max(axis=0).tolist()],
-                           "field_confidence": float(confidence),
-                           "ocr_confidence": min(readings[index]["confidence"] for index in used),
-                           "reading_indices": used, "source": source,
-                           "engine": readings[used[0]]["engine"]})
-    return candidates
+def _tilt(image, degrees):
+    height, width = image.shape[:2]
+    transform = cv2.getRotationMatrix2D((width / 2, height / 2), degrees, 1)
+    cosine, sine = abs(transform[0, 0]), abs(transform[0, 1])
+    out_width = max(1, round(width * cosine + height * sine))
+    out_height = max(1, round(height * cosine + width * sine))
+    transform[:, 2] += [(out_width - width) / 2, (out_height - height) / 2]
+    aligned = cv2.warpAffine(image, transform, (out_width, out_height), borderMode=cv2.BORDER_REPLICATE)
+    margin = int(out_height * .17)
+    return aligned[margin:out_height - margin] if margin else aligned
 
 
-def enhance(rgb):
-    grey = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    grey = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(grey)
-    scale = OCR_SCALE if max(grey.shape) < OCR_ENLARGE_BELOW else 1
-    return cv2.resize(grey, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC), scale
+def _contrast(image):
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    gray = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(6, 4)).apply(gray)
+    return cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
 
 
 class BottleOCR:
-    """Load EasyOCR and optional field/PARSeq readers once per run."""
+    """Read tare and approval markings from one matched three-camera bottle."""
 
-    def __init__(self, device="cpu", fields=None, selection=None):
-        import easyocr
-        self.reader = easyocr.Reader(["en"], gpu=False if device == "cpu" else device, verbose=False)
-        self.device = device
-        self.selection = selection if selection is not None else load_selection()
-        self.fields = None
-        if fields:
-            from doctr.models import recognition_predictor
-            from ultralytics import YOLO
-            self.fields = YOLO(str(fields))
-            self.second = recognition_predictor("parseq", pretrained=True)
+    def __init__(self, models):
+        self.models = models
 
-    def text(self, rgb, x0=0, y0=0, source="whole_crop"):
-        tokens = []
-        image, scale = enhance(rgb)
-        for box, text, confidence in self.reader.readtext(image, detail=1):
-            points = np.asarray(box, dtype=float) / scale + (x0, y0)
-            tokens.append({"text": text, "confidence": float(confidence),
-                           "box": points.tolist(), "source": source, "engine": "easyocr"})
-        return tokens
+    @classmethod
+    def from_directory(cls, directory):
+        from .ocr_init import FastOCRModels
+        models = FastOCRModels(directory)
+        models.warmup()
+        return cls(models)
 
-    def read(self, image):
-        image = ImageOps.exif_transpose(image).convert("RGB")
-        rgb = np.array(image)
-        height, width = rgb.shape[:2]
-        result = {"image_size": [width, height], "readings": self.text(rgb),
-                  "proposals": [], "candidates": [], "fields": {}}
-        if self.fields is None:
-            return result
-        centres = [np.mean(token["box"], axis=0) for token in result["readings"]]
-        found = self.fields.predict(image, device=self.device,
-                                    conf=OCR_PROPOSAL_CONFIDENCE, verbose=False)[0]
-        detections = zip(found.boxes.conf.tolist(), found.boxes.cls.tolist(), found.boxes.xyxy.tolist())
-        for confidence, cls, (x1, y1, x2, y2) in sorted(detections, reverse=True):
-            name = found.names[int(cls)]
-            x1, y1 = max(0, int(x1)), max(0, int(y1))
-            x2, y2 = min(width, int(x2)), min(height, int(y2))
-            if x2 <= x1 or y2 <= y1:
-                continue
-            box = [x1, y1, x2, y2]
-            left, top = max(0, x1 - OCR_PAD), max(0, y1 - OCR_PAD)
-            right, bottom = min(width, x2 + OCR_PAD), min(height, y2 + OCR_PAD)
-            tokens = self.text(rgb[top:bottom, left:right], left, top, "field_region")
-            text, score = self.second([np.ascontiguousarray(rgb[top:bottom, left:right])])[0]
-            tokens.append({"text": text, "confidence": float(score), "source": "field_region",
-                           "engine": "parseq", "box": [[left, top], [right, top],
-                           [right, bottom], [left, bottom]]})
-            indices = list(range(len(result["readings"]), len(result["readings"]) + len(tokens)))
-            result["readings"] += tokens
-            result["proposals"].append({"field": name, "box": box, "field_confidence": float(confidence),
-                                        "reading_indices": indices})
-            for engine_indices in (indices[:-1], indices[-1:]):
-                result["candidates"] += field_candidates(name, result["readings"], engine_indices,
-                                                          box, confidence, "field_region")
-            inside = [index for index, (x, y) in enumerate(centres)
-                      if x1 <= x < x2 and y1 <= y < y2]
-            result["candidates"] += field_candidates(name, result["readings"], inside,
-                                                      box, confidence, "whole_crop")
-        if result["proposals"]:
-            result["fields"] = select_fields({"image": result}, self.selection)
-        return result
+    def read_bottle(self, crops, boxes=None):
+        if set(crops) != set(CAMERA_INSPECTION_ORDER):
+            raise ValueError("OCR needs front, back_left and back_right crops from one bottle.")
+        images = {camera: np.asarray(crops[camera].convert("RGB")) for camera in CAMERA_INSPECTION_ORDER}
+        proposals = self.models.detect(images)
+        regions = []
+        for camera, image in images.items():
+            for region in sorted(proposals[camera], key=lambda proposal: OCR_FIELDS.index(proposal["field"])):
+                x, y, right, bottom = region["box"]
+                patch = image[max(0, y - OCR_PAD):bottom + OCR_PAD,
+                              max(0, x - OCR_PAD):right + OCR_PAD]
+                evidence = dict(region, view=camera, camera=camera,
+                                engine="ppocrv6_small", source="field_region")
+                if boxes is not None:
+                    box = boxes[camera]
+                    evidence.update(frame=box["frame"], track_id=box["track_id"], bottle_box=box["box"])
+                regions.append((evidence, patch, "raw"))
 
+        readings = []
 
-def reselect(document, config):
-    if document.get("ocr_reader") == "ppocr_v6_small":
-        raise ValueError("Fast OCR uses its own camera voting. Replay it on the original bottle crops.")
-    def update_view(view):
-        view["fields"] = select_fields({"image": view}, config) if view["proposals"] else {}
+        def read_stage(batch):
+            texts = self.models.recognize([patch for _, patch, _ in batch]) if batch else []
+            for (region, _, method), (text, confidence) in zip(batch, texts, strict=True):
+                value, labeled, punctuation = _number(text, region["field"])
+                readings.append(dict(region, method=method, text=text, ocr_confidence=confidence,
+                                     value=value, labeled=labeled, stamp_punctuation=punctuation))
 
-    if "images" in document:
-        for result in document["images"]:
-            update_view(result)
-        if document.get("same_bottle"):
-            document["fields"] = select_fields({r["image_path"]: r for r in document["images"]}, config)
-    elif "predictions" in document:
-        for result in document["predictions"]:
-            if "ocr" in result:
-                for view in result["ocr"].values():
-                    update_view(view)
-                result["ocr_fields"] = select_fields(result["ocr"], config, result["crops"])
-    else:
-        raise ValueError("Expected standalone images or three-camera predictions.")
-    document["ocr_selection"] = config
-    return document
+        read_stage(regions)
+        missing = {field for field in OCR_FIELDS if _select(readings, field, "screen")["value"] is None}
+        retry = [(region, patch) for region, patch, _ in regions if region["field"] in missing]
+        if retry:
+            read_stage([(region, _contrast(patch), "contrast") for region, patch in retry])
+            angled = []
+            for region, patch in retry:
+                if (region["field"] == "tare_kg" and region["field_confidence"] >= .15
+                        and patch.shape[0] > .48 * patch.shape[1]):
+                    for angle in (-34, 34):
+                        angled.append((region, _tilt(patch, angle), f"tilt{angle}"))
+            read_stage(angled)
+
+        views = {}
+        for camera, image in images.items():
+            seen = [reading for reading in readings if reading["view"] == camera]
+            views[camera] = dict(image_size=[image.shape[1], image.shape[0]], proposals=proposals[camera],
+                                 readings=seen, candidates=[reading for reading in seen
+                                                            if reading["value"] is not None])
+        tare = _select(readings, "tare_kg", "raw")
+        if tare["value"] is None:
+            tare = _select(readings, "tare_kg", "supported")
+        fields = {
+            "tare_kg": tare,
+            "approval_until_date": _select(readings, "approval_until_date", "supported"),
+        }
+        return views, fields
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description="Read tare and approval markings from bottle crops.")
-    parser.add_argument("images", type=Path, nargs="+")
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--fields", type=Path)
-    parser.add_argument("--selection-config", type=Path)
-    parser.add_argument("--same-bottle", action="store_true")
-    parser.add_argument("--device", choices=("cpu", "mps", "cuda:0"), default="cpu")
-    args = parser.parse_args(argv)
-    selection = load_selection(args.selection_config)
-    ocr = BottleOCR(args.device, args.fields, selection)
-    results = []
-    for path in args.images:
-        with Image.open(path) as image:
-            results.append({"image_path": str(path), **ocr.read(image)})
-    document = {"ocr_selection": selection, "same_bottle": args.same_bottle, "images": results}
-    if args.same_bottle:
-        document["fields"] = select_fields({r["image_path"]: r for r in results}, selection)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(document, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return document
-
-
-__all__ = ["BottleOCR", "load_selection", "select_fields", "parse_candidates", "parse_value"]
+__all__ = ["BottleOCR", "NUMERIC", "parse_value", "plausible_value"]

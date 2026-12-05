@@ -133,24 +133,30 @@ class DinoPipelineTests(unittest.TestCase):
             self.assertEqual(capture.get(cv2.CAP_PROP_FRAME_COUNT), 48)
             capture.release()
 
-            config = orchestrator.load_selection()
-            for limits in config["fields"].values():
-                limits.update(min_ocr_confidence=0.7, min_field_confidence=0.7, min_margin=0.1)
-            config_path = root / "selection.json"
-            config_path.write_text(json.dumps(config))
+            ocr_model_dir = root / "fast-ocr"
+            ocr_model_dir.mkdir()
             target = root / "with_ocr"
-            observations = [{"field": name, "value": value, "field_confidence": 0.9,
-                             "ocr_confidence": 0.9, "box": [1, 1, 5, 5], "source": "field_region"}
-                            for name, value in (("tare_kg", 10.7), ("approval_until_date", "2025"))]
+            views = {camera: {"image_size": [64, 48], "proposals": [], "readings": [], "candidates": []}
+                     for camera in orchestrator.VIDEO_CAMERAS}
+            fields = {
+                "tare_kg": {"status": "accepted", "value": 10.7},
+                "approval_until_date": {"status": "accepted", "value": "2025"},
+            }
             with (patch("src.scripts.modular_pipeline.orchestrator.DinoBottleClassifier", return_value=classifier),
-                  patch.object(orchestrator, "BottleOCR") as reader):
-                reader.return_value.selection = config
-                reader.return_value.read.return_value = {"readings": [], "fields": {}, "candidates": observations}
-                orchestrator.main([*args, "--output", str(target), "--ocr", "--ocr-selection-config",
-                                   str(config_path), "--inspection-year", "2025", "--seconds", "1.8",
+                  patch.object(orchestrator.BottleOCR, "from_directory") as reader_factory):
+                reader = reader_factory.return_value
+                reader.read_bottle.return_value = views, fields
+                orchestrator.main([*args, "--output", str(target), "--ocr", str(ocr_model_dir),
+                                   "--inspection-year", "2025", "--seconds", "1.8",
                                    "--camera-offsets", "0", "0", "0"])
-                self.assertEqual(reader.return_value.read.call_count, 3)
+                reader_factory.assert_called_once_with(ocr_model_dir)
+                self.assertEqual(reader.read_bottle.call_count, 1)
             summary = json.loads((target / "predictions.json").read_text())
+            self.assertEqual(summary["ocr_model_dir"], str(ocr_model_dir))
+            self.assertNotIn("ocr_reader", summary)
+            self.assertNotIn("ocr_budget_seconds", summary)
+            self.assertNotIn("ocr_selection", summary)
+            self.assertNotIn("ocr_fields", summary)
             prediction, = summary["predictions"]
             with (target / "bottles.csv").open() as stream:
                 row, = csv.DictReader(stream)
