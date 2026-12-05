@@ -420,8 +420,6 @@ class VideoParser:
                 sx = TILE_WIDTH / frame.shape[1]
                 sy = tile_height / frame.shape[0]
                 frame = cv2.resize(frame, (TILE_WIDTH, tile_height))
-                cv2.line(frame, (int(LINE_FRAC * frame.shape[1]), 0),
-                         (int(LINE_FRAC * frame.shape[1]), frame.shape[0]), (0, 255, 255), 2)
                 source_frame = synchronized_frame + offsets[camera_index]
                 frame_boxes = boxes[camera_index].get(source_frame)
                 for row in [] if frame_boxes is None else frame_boxes.itertuples():

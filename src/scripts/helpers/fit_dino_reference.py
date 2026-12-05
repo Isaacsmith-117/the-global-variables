@@ -113,7 +113,7 @@ def main(argv=None):
     sources.add_argument("--manifest", type=Path, help="Reviewed OK triplets CSV; paths are relative to its directory.")
     sources.add_argument("--features", type=Path, help="Previously extracted matching gass.dino_ok_triplets.v1 NPZ.")
     parser.add_argument("--weights", type=Path, help="Local dinov2_vits14_pretrain.pth for CSV extraction.")
-    parser.add_argument("--source-dir", type=Path, help="Local pinned DINOv2 source for CSV extraction.")
+    parser.add_argument("--source-dir", type=Path, help="Local DINOv2 source for CSV extraction.")
     parser.add_argument("--device", default="cpu", help="Torch device for extracting reference features.")
     parser.add_argument("--output", type=Path, required=True, help="Portable fitted reference bundle (NPZ).")
     args = parser.parse_args(argv)

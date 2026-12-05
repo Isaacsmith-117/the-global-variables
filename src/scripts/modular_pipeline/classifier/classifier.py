@@ -17,8 +17,6 @@ from ..pipeline_config import (
 
 CAMERAS = CAMERA_INSPECTION_ORDER
 
-SOURCE_REVISION = "7764ea0f912e53c92e82eb78a2a1631e92725fc8"
-SOURCE_SHA256 = "2c20f583de9311c2e4f0aac31cdd0c60b0d78fb98615ca5e3871a9dcbb9a62e1"
 WEIGHTS_SHA256 = "b938bf1bc15cd2ec0feacfe3a1bb553fe8ea9ca46a7e1d8d00217f29aef60cd9"
 DESCRIPTOR = "dinov2_vits14.cls.l2.rgb224_bilinear_black.imagenet.v1"
 REFERENCE_FORMAT = "gass.dino_nearest_mean.v1"
@@ -59,12 +57,6 @@ def check_metadata(data, expected_format):
 
 def _load_backbone(source_dir, weights_path):
     root = Path(source_dir).resolve()
-    digest = hashlib.sha256()
-    files = sorted([root / "hubconf.py", *(root / "dinov2").rglob("*.py")])
-    for path in files:
-        digest.update(path.relative_to(root).as_posix().encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
-    if digest.hexdigest() != SOURCE_SHA256:
-        raise ValueError(f"Expected the unmodified local DINOv2 source at revision {SOURCE_REVISION}.")
     with Path(weights_path).open("rb") as checkpoint:
         if hashlib.file_digest(checkpoint, "sha256").hexdigest() != WEIGHTS_SHA256:
             raise ValueError("Unexpected DINOv2 weights. Use the distilled dinov2_vits14_pretrain.pth backbone.")
@@ -74,7 +66,7 @@ def _load_backbone(source_dir, weights_path):
         if name == "dinov2" or name.startswith("dinov2."):
             filename = getattr(module, "__file__", None)
             if filename is None or not Path(filename).resolve().is_relative_to(root):
-                raise ValueError("Another DINOv2 source is already imported. Load the pinned source in a fresh process.")
+                raise ValueError("Another DINOv2 source is already imported. Load the requested source in a fresh process.")
     sys.path.insert(0, str(root))
     try:
         hub = importlib.import_module("dinov2.hub.backbones")
@@ -192,6 +184,6 @@ class DinoBottleClassifier:
 __all__ = [
     "BANK_SIZE", "CALIBRATION_SIZE", "CAMERAS", "DESCRIPTOR", "DinoBottleClassifier",
     "DinoEncoder", "DinoReference", "FEATURE_FORMAT", "FOLDS", "REFERENCE_FORMAT",
-    "REPEATS", "SOURCE_REVISION", "SOURCE_SHA256", "WEIGHTS_SHA256", "check_metadata",
+    "REPEATS", "WEIGHTS_SHA256", "check_metadata",
     "fitted_digest", "preprocess", "validate_ok_triplets",
 ]

@@ -143,17 +143,13 @@ class TestDinoImages(unittest.TestCase):
                 fit.read_reviewed_manifest(manifest, None, None, "cpu")
             encoder.assert_not_called()
 
-    def test_source_pin_rejects_unverified_code_before_import(self):
+    def test_source_code_is_not_pinned_but_weights_remain_verified(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            (root/"hubconf.py").write_text("raise AssertionError('unverified source executed')")
-            with self.assertRaisesRegex(ValueError, "source"):
-                dino.DinoEncoder(root/"weights.pth", root)
-            checksum = hashlib.sha256(b"hubconf.py\0" + hashlib.sha256((root/"hubconf.py").read_bytes()).digest())
+            (root/"hubconf.py").write_text("unverified source is allowed")
             (root/"weights.pth").write_bytes(b"another checkpoint")
-            with patch.object(dino, "SOURCE_SHA256", checksum.hexdigest()):
-                with self.assertRaisesRegex(ValueError, "weights"):
-                    dino.DinoEncoder(root/"weights.pth", root)
+            with self.assertRaisesRegex(ValueError, "weights"):
+                dino.DinoEncoder(root/"weights.pth", root)
 
     def test_csv_and_cache_fitting_entry_points_produce_same_reference(self):
         inputs = ok_features()

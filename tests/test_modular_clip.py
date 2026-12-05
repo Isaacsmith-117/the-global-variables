@@ -36,6 +36,7 @@ class ModularClipTests(unittest.TestCase):
             model.predict.side_effect = lambda views, bottle_id: {"status": "OK", "reasons": []}
             with (patch.object(cv2, "VideoCapture", return_value=cap), patch.object(cv2, "VideoWriter") as writer,
                   patch.object(cv2, "imshow"), patch.object(cv2, "waitKey", return_value=ord("q")),
+                  patch.object(cv2, "line") as draw_line,
                   patch.object(cv2, "destroyAllWindows"),
                   patch.object(orchestrator, "DinoBottleClassifier", return_value=model)):
                 orchestrator.main(["--videos", *videos, "--weights", str(weights),
@@ -44,6 +45,7 @@ class ModularClipTests(unittest.TestCase):
                                    "--tracks-dir", str(root), "--output", str(root / "out"),
                                    "--start-seconds", "4", "--seconds", "5", "--device", "cpu"])
             writer.return_value.write.assert_called_once()
+            draw_line.assert_not_called()
             self.assertEqual(model.predict.call_count, 2)
             result = json.loads((root / "out/predictions.json").read_text())
             self.assertEqual((result["start_frame"], result["end_frame"], result["requested_end_frame"]), (40, 41, 90))

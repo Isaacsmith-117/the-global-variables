@@ -14,7 +14,7 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-**Inputs and models.** Obtain the team's authorized `13_44` videos, reference workbook and saved tracks. Put them at the paths below. Keep the bottle detector and the pinned DINOv2 source and encoder, fitted OK-bottle reference, and selective OCR bundle under `src/models/`. The pipeline guide covers [DINO setup](src/scripts/modular_pipeline/README.md#dino-visual-classifier) and [OCR model preparation](src/scripts/modular_pipeline/README.md#selective-ocr). Keep plant footage, workbooks and derived bottle data local.
+**Inputs and models.** Obtain the team's authorized `13_44` videos, reference workbook and saved tracks. Put them at the paths below. Keep the bottle detector, DINOv2 source and encoder, fitted OK-bottle reference, and selective OCR bundle under `src/models/`. The pipeline guide covers [DINO setup](src/scripts/modular_pipeline/README.md#dino-visual-classifier) and [OCR model preparation](src/scripts/modular_pipeline/README.md#selective-ocr). Keep plant footage, workbooks and derived bottle data local.
 
 ```sh
 video=data/primagaz_vids/13_44

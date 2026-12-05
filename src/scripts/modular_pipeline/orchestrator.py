@@ -249,7 +249,7 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, default=RUNS_DIR / "modular_pipeline")
     parser.add_argument("--dino-reference", type=Path, help="Local frozen three-camera DINO reference bundle.")
     parser.add_argument("--dino-weights", type=Path, help="Local DINOv2 ViT-S/14 encoder weights.")
-    parser.add_argument("--dino-source", type=Path, help="Local pinned DINOv2 source directory.")
+    parser.add_argument("--dino-source", type=Path, help="Local DINOv2 source directory.")
     parser.add_argument("--camera-offsets", type=int, nargs=3, metavar=("BACK_LEFT", "BACK_RIGHT", "FRONT"),
                         help="Calibrated crossing offsets in frames relative to back_left (zero).")
     parser.add_argument("--inspection-year", type=int,
