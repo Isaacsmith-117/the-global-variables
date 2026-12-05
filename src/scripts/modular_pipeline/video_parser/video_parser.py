@@ -220,31 +220,34 @@ def schedule_decision_cards(predictions, fps, start, end):
     return cards
 
 
-def draw_decision_card(frame, prediction):
-    """Draw the opaque centered station decision card over the rendered video."""
+def draw_decision_card(panel, prediction, top):
+    """Draw the latest decision above the bottle table, returning the card bottom."""
+    if panel.shape[0] - top < 52:
+        return top
     messages = [part for message in prediction.get("decision_messages", [])
-                for part in textwrap.wrap(message, width=32)]
-    width, height = 300, 210 + 22 * len(messages)
-    x = (frame.shape[1] - width) // 2
-    y = (frame.shape[0] - height) // 2
-    cv2.rectangle(frame, (x, y), (x + width, y + height), (16, 16, 16), -1)
-    cv2.rectangle(frame, (x, y), (x + width, y + height), (75, 75, 75), 1)
+                for part in textwrap.wrap(message, width=58)]
+    max_messages = max(0, (panel.shape[0] - top - 142) // 18)
+    if len(messages) > max_messages:
+        messages = messages[:max_messages]
+        if messages:
+            messages[-1] = messages[-1][:55].rstrip() + "..."
+    bottom = top + 52 + 18 * len(messages)
+    cv2.rectangle(panel, (10, top), (panel.shape[1] - 10, bottom), (16, 16, 16), -1)
+    cv2.rectangle(panel, (10, top), (panel.shape[1] - 10, bottom), (75, 75, 75), 1)
 
     content = decision_card_content(prediction)
     title, title_color = content[0]
-    if "bottle_id" in prediction:
-        title = f"Bottle {prediction['bottle_id']} | {title}"
+    title = f"Latest bottle {prediction.get('bottle_id', '-')} | {title}"
     font = cv2.FONT_HERSHEY_SIMPLEX
-    (text_width, _), _ = cv2.getTextSize(title, font, 0.9, 2)
-    cv2.putText(frame, title, (x + (width - text_width) // 2, y + 48),
-                font, 0.9, title_color, 2, cv2.LINE_AA)
-    for index, (text, color) in enumerate(content[1:]):
-        (text_width, _), _ = cv2.getTextSize(text, font, 0.75, 2)
-        cv2.putText(frame, text, (x + (width - text_width) // 2, y + 98 + index * 38),
-                    font, 0.75, color, 2, cv2.LINE_AA)
+    cv2.putText(panel, title, (20, top + 20), font, 0.55, title_color, 1, cv2.LINE_AA)
+    for x, (text, color) in zip((20, 185, 360), content[1:]):
+        cv2.putText(panel, text, (x, top + 43), font, 0.48, color, 1, cv2.LINE_AA)
     for index, message in enumerate(messages):
-        cv2.putText(frame, message, (x + 10, y + 210 + index * 22),
+        while cv2.getTextSize(message, font, 0.45, 1)[0][0] > panel.shape[1] - 40:
+            message = message[:-4].rstrip() + "..."
+        cv2.putText(panel, message, (20, top + 62 + index * 18),
                     font, 0.45, (235, 235, 235), 1, cv2.LINE_AA)
+    return bottom
 
 
 def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=None):
@@ -469,15 +472,16 @@ class VideoParser:
 
                     }
 
-            table_top = 26 + 21 * len(panel_lines) + 38
-            draw_bottle_table(panel, table_predictions, synchronized_frame, start, table_top)
-
-            grid = np.vstack([np.hstack(tiles[:2]), np.hstack([tiles[2], panel])])
             while next_card < len(decision_cards) and decision_cards[next_card][0] <= synchronized_frame:
                 active_card = decision_cards[next_card]
                 next_card += 1
+            table_top = 26 + 21 * len(panel_lines) + 12
             if active_card is not None and synchronized_frame < active_card[1]:
-                draw_decision_card(grid, active_card[2])
+                table_top = draw_decision_card(panel, active_card[2], table_top) + 24
+            if table_top + 43 < panel.shape[0]:
+                draw_bottle_table(panel, table_predictions, synchronized_frame, start, table_top)
+
+            grid = np.vstack([np.hstack(tiles[:2]), np.hstack([tiles[2], panel])])
             writer.write(grid)
             if (synchronized_frame - start + 1) % 230 == 0:
                 print(f"Rendered {synchronized_frame - start + 1}/{end - start} frames", flush=True)

@@ -39,7 +39,7 @@ Without `--camera-offsets`, the pipeline infers camera delays from the ordered c
 
 OCR is optional and has one mode: pass `--ocr path/to/fast-ocr` to enable the selective reader. The base model bundle contains the field detector and PP-OCRv6 recognizer. Add the pinned `peer.onnx` and `text-lines.onnx` models shown below; startup verifies their SHA-256 hashes. The reader checks early, crossing and late views, rereads alternative field boxes, then uses a wider text-line search for unresolved markings or another tracked camera angle when a plausible reading needs independent support. Conflicting tare values are withheld. Tare values must be 5–25 kg and approval dates must fall in 2000–2040. Without `--ocr`, no OCR inference runs; with DINO enabled, visual OK alone does not authorize FILL.
 
-The reader may inspect up to one additional second of tracked footage for angle confirmation. `predictions.json` records its field evidence, fallback route, inspected frames and last OCR frame. The decision card appears in the center once that last frame is reached and remains until the next result. `crossing_in_clip` is false when the crossing or final OCR exposure falls outside the written clip. `inspection_seconds` measures crop retrieval, classification, OCR and the final decision; it is not a timeout. Install dependencies from `requirements.txt`.
+The reader may inspect up to one additional second of tracked footage for angle confirmation. `predictions.json` records its field evidence, fallback route, inspected frames and last OCR frame. The latest decision appears in the bottom-right panel once that last frame is reached and remains until the next result. `crossing_in_clip` is false when the crossing or final OCR exposure falls outside the written clip. `inspection_seconds` measures crop retrieval, classification, OCR and the final decision; it is not a timeout. Install dependencies from `requirements.txt`.
 
 ## DINO visual classifier
 
@@ -109,7 +109,7 @@ The base CSV columns are `bottle_id`, `status`, `visual_status`, `tare_kg`, `tar
 
 Run the modules from the repository root with package-style commands such as `python -m src.scripts.modular_pipeline.orchestrator`.
 
-The output panel contains a growing `BOTTLE INSPECTIONS (newest first)` table with the action or final status, visual status, tare and approval year. The newest row has a highlighted background and yellow left marker. Cylinder boxes and action text are green for `FILL`, red for `PUSH`, and grey when no station action is available. `NOT_CHECKED` is displayed as `UNCHECKED`. The info panel shows station action totals above the table.
+The output panel shows station totals, the latest bottle's decision and a `BOTTLE INSPECTIONS (newest first)` table. The table shows the action or final status, visual status, tare and approval year; the newest row has a highlighted background and yellow left marker. Decision messages are shortened when space is limited. Cylinder boxes and action text are green for `FILL`, red for `PUSH`, and grey when no station action is available. `NOT_CHECKED` is displayed as `UNCHECKED`.
 
 ## Ground-truth evaluation
 

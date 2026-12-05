@@ -131,6 +131,9 @@ class DinoPipelineTests(unittest.TestCase):
         self.assertEqual(tuple(frames[1][40, 40]), (70, 70, 255))
         self.assertEqual(tuple(frames[1][40, 160]), video_parser.GREY)
         self.assertEqual(tuple(frames[2][40, 160]), (60, 220, 70))
+        self.assertEqual(tuple(frames[2][359, 640]), (0, 0, 0))
+        self.assertIn("Latest bottle 1 | PUSH", texts)
+        self.assertIn("Latest bottle 2 | FILL", texts)
 
     def test_cli_rejects_incomplete_assets_and_conflicting_modes_before_opening_videos(self):
         assets = ["--dino-reference", "reference.npz", "--dino-weights", "encoder.pth", "--dino-source", "."]
