@@ -13,13 +13,13 @@ import torch
 
 try:
     from .pipeline_config import (
-        COLORS, GREY, IMAGE_SIZE, LINE_FRAC, MAX_CROSSING_SPREAD_FRAMES,
+        GREY, IMAGE_SIZE, LINE_FRAC, MAX_CROSSING_SPREAD_FRAMES,
         MIN_MOVE_FRAC, MIN_TRACK_FRAMES, REASON_LABELS, TILE_WIDTH,
         TRACK_CONFIDENCE, TRACKER, VIDEO_CAMERAS,
     )
 except ImportError:
     from pipeline_config import (
-        COLORS, GREY, IMAGE_SIZE, LINE_FRAC, MAX_CROSSING_SPREAD_FRAMES,
+        GREY, IMAGE_SIZE, LINE_FRAC, MAX_CROSSING_SPREAD_FRAMES,
         MIN_MOVE_FRAC, MIN_TRACK_FRAMES, REASON_LABELS, TILE_WIDTH,
         TRACK_CONFIDENCE, TRACKER, VIDEO_CAMERAS,
     )
@@ -143,24 +143,9 @@ def synchronize_crossings(events, camera_offsets=None):
     return offsets, passages
 
 
-def draw_tag(frame, lines, x, y, color):
-    lines = [part for line in lines for part in textwrap.wrap(line, width=48)]
-    widths = [cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)[0][0] for line in lines]
-    width, height = max(widths) + 10, 22 * len(lines) + 6
-    x = max(0, min(x, frame.shape[1] - width))
-    y = max(0, min(y - height, frame.shape[0] - height))
-    cv2.rectangle(frame, (x, y), (x + width, y + height), (12, 12, 12), -1)
-    for index, line in enumerate(lines):
-        cv2.putText(frame, line, (x + 5, y + 19 + index * 22),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
-
-
-def ocr_label(reading):
-    if reading is None:
-        return "OCR: unavailable"
-    fields = [f"{name}: {'?' if field['value'] is None else field['value']}"
-              for name, field in reading["fields"].items()]
-    return "OCR | " + (" | ".join(fields) or "no fields")
+def station_color(prediction):
+    action = prediction.get("station_action") if prediction is not None else None
+    return {"FILL": (60, 220, 70), "PUSH": (70, 70, 255)}.get(action, GREY)
 
 
 def bottle_table_row(prediction):
@@ -233,7 +218,7 @@ def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=N
     header_y = table_top + 25
     decision_heading = "ACTION" if "station_action" in completed[0] else "FINAL"
     columns = ((20, "ID"), (55, decision_heading), (175, "VISUAL"),
-               (350, "TARE"), (420, "YEAR"), (495, "OCR"))
+               (350, "TARE"), (420, "YEAR"))
     for x, label in columns:
         cv2.putText(panel, label, (x, header_y), cv2.FONT_HERSHEY_SIMPLEX,
                     0.45, (180, 180, 180), 1, cv2.LINE_AA)
@@ -245,7 +230,7 @@ def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=N
 
     for index, prediction in enumerate(completed[:max_rows]):
         y = first_row_y + index * row_height
-        final_status, visual, tare, year, ocr_status = bottle_table_row(prediction)
+        final_status, visual, tare, year, _ = bottle_table_row(prediction)
         latest = prediction.get("ready_frame") == latest_ready
 
         if latest:
@@ -254,9 +239,7 @@ def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=N
             cv2.rectangle(panel, (10, y - 17), (16, y + 5),
                           (0, 220, 255), -1)
 
-        status_color = {"OK": (60, 220, 70), "NOK": (70, 70, 255),
-                        "FILL": (60, 220, 70), "PUSH": (70, 70, 255),
-                        "INCOMPLETE": (0, 200, 255)}.get(final_status, (180, 180, 180))
+        status_color = station_color(prediction)
         cv2.putText(panel, str(prediction.get("bottle_id", "-")), (20, y),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
         cv2.putText(panel, str(final_status), (55, y),
@@ -269,8 +252,36 @@ def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=N
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
         cv2.putText(panel, year, (420, y),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
-        cv2.putText(panel, ocr_status, (495, y),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1, cv2.LINE_AA)
+
+
+def draw_latest_bottle(grid, predictions, synchronized_frame, start):
+    completed = [prediction for prediction in predictions.values()
+                 if start <= prediction.get("ready_frame", synchronized_frame + 1) <= synchronized_frame]
+    if not completed:
+        return
+    prediction = max(completed, key=lambda item: item["ready_frame"])
+    action, visual, tare, year, _ = bottle_table_row(prediction)
+    heading = "Action" if "station_action" in prediction else "Final"
+    tare_text = f"{tare} kg" if tare != "-" else "-"
+    lines = [f"Bottle {prediction.get('bottle_id', '-')}  |  {heading}: {action}",
+             f"Visual: {visual}  |  Tare: {tare_text}  |  Year: {year}"]
+    lines.extend(prediction.get("decision_messages", []))
+    if "station_action" not in prediction:
+        lines.extend(reason_labels(prediction))
+    lines = [part for line in lines for part in textwrap.wrap(line, width=52)]
+    max_lines = max(1, (grid.shape[0] - 20) // 22)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        lines[-1] = "..."
+    width = max(cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)[0][0]
+                for line in lines) + 20
+    height = 22 * len(lines) + 12
+    x, y = (grid.shape[1] - width) // 2, (grid.shape[0] - height) // 2
+    cv2.rectangle(grid, (x, y), (x + width, y + height), (12, 12, 12), -1)
+    for index, line in enumerate(lines):
+        color = station_color(prediction) if index == 0 else (235, 235, 235)
+        cv2.putText(grid, line, (x + 10, y + 20 + index * 22),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
 
 
 def reason_labels(prediction):
@@ -402,8 +413,6 @@ class VideoParser:
                 sx = TILE_WIDTH / frame.shape[1]
                 sy = tile_height / frame.shape[0]
                 frame = cv2.resize(frame, (TILE_WIDTH, tile_height))
-                cv2.line(frame, (int(LINE_FRAC * frame.shape[1]), 0),
-                         (int(LINE_FRAC * frame.shape[1]), frame.shape[0]), (0, 255, 255), 2)
                 source_frame = synchronized_frame + offsets[camera_index]
                 frame_boxes = boxes[camera_index].get(source_frame)
                 for row in [] if frame_boxes is None else frame_boxes.itertuples():
@@ -411,27 +420,14 @@ class VideoParser:
                     passed = source_frame >= crossed_at[camera_index][row.track_id]
                     if passed:
                         seen.add(bottle_id)
-                    color = COLORS[bottle_id % len(COLORS)] if passed else GREY
                     label = f"ID {bottle_id}" if passed else "ID ?"
-                    lines = [f"{label} {row.conf:.2f}"]
                     prediction = predictions.get(bottle_id)
                     ready = prediction is not None and synchronized_frame >= prediction["ready_frame"]
-                    if args.classifier or dino:
-                        status = prediction["status"] if ready else "Inspecting"
-                        color = {"OK": (60, 220, 70), "NOK": (70, 70, 255),
-                                 "INCOMPLETE": (0, 200, 255)}.get(status, GREY)
-                        lines = [f"ID {bottle_id} | Visual: {status}"]
-                        if ready and dino:
-                            lines.append(f"Station: {prediction['station_action'] or 'visual only'}")
-                            lines.extend(prediction["decision_messages"])
-                        elif ready:
-                            lines += reason_labels(prediction)
-                    if args.ocr or getattr(args, "fast_ocr", None):
-                        reading = {"fields": prediction.get("ocr_fields", {})} if ready else None
-                        lines.append(ocr_label(reading) if ready else "OCR: waiting for views")
+                    color = station_color(prediction if ready else None)
                     x1, y1, x2, y2 = int(row.x1 * sx), int(row.y1 * sy), int(row.x2 * sx), int(row.y2 * sy)
                     cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                    draw_tag(frame, lines, x1, y1, color)
+                    cv2.putText(frame, label, (max(0, x1), max(16, y1 - 5)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
                 cv2.putText(frame, videos[camera_index].stem, (10, frame.shape[0] - 15),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
                 tiles.append(frame)
@@ -487,6 +483,7 @@ class VideoParser:
             draw_bottle_table(panel, table_predictions, synchronized_frame, start, table_top)
 
             grid = np.vstack([np.hstack(tiles[:2]), np.hstack([tiles[2], panel])])
+            draw_latest_bottle(grid, table_predictions, synchronized_frame, start)
             writer.write(grid)
             if (synchronized_frame - start + 1) % 230 == 0:
                 print(f"Rendered {synchronized_frame - start + 1}/{end - start} frames", flush=True)
