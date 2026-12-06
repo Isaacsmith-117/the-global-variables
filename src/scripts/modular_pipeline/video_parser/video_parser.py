@@ -215,7 +215,7 @@ def bottle_table_row(prediction):
     return short_status, visual_status, tare, year
 
 
-def schedule_decision_cards(predictions, fps, start, end, duration_seconds=2.0):
+def schedule_decision_cards(predictions, fps, start, end, duration_seconds=1.5):
     """Schedule each decision after its evidence frame; later cards can replace earlier ones."""
     duration = max(1, round(fps * duration_seconds))
     cards = []
