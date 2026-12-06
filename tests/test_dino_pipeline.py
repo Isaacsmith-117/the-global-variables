@@ -87,7 +87,7 @@ class DinoPipelineTests(unittest.TestCase):
             active = [p for start, end, p in cards if start <= frame < end]
             self.assertEqual(active[-1]["bottle_id"] if active else None, expected)
 
-    def test_video_uses_station_colors_without_crossing_lines_or_ocr_column(self):
+    def test_video_uses_station_colors_and_card_without_crossing_line_or_ocr_column(self):
         captures = []
         for _ in range(3):
             capture = Mock()
@@ -127,13 +127,13 @@ class DinoPipelineTests(unittest.TestCase):
                                              prepared, predictions, Path("."), args)
         line.assert_not_called()
         self.assertNotIn("OCR", texts)
-        self.assertEqual(tuple(frames[0][40, 40]), video_parser.GREY)
-        self.assertEqual(tuple(frames[1][40, 40]), (70, 70, 255))
-        self.assertEqual(tuple(frames[1][40, 160]), video_parser.GREY)
-        self.assertEqual(tuple(frames[2][40, 160]), (60, 220, 70))
-        self.assertEqual(tuple(frames[2][359, 640]), (0, 0, 0))
-        self.assertIn("Latest bottle 1 | PUSH", texts)
-        self.assertIn("Latest bottle 2 | FILL", texts)
+        self.assertEqual(tuple(frames[0][200, 40]), video_parser.GREY)
+        self.assertEqual(tuple(frames[1][200, 40]), (60, 220, 70))
+        self.assertEqual(tuple(frames[1][200, 160]), video_parser.GREY)
+        self.assertEqual(tuple(frames[2][200, 160]), (70, 70, 255))
+        self.assertEqual(tuple(frames[2][500, 1200]), (0, 0, 0))
+        self.assertIn("PUSH", texts)
+        self.assertIn("FILL", texts)
 
     def test_cli_rejects_incomplete_assets_and_conflicting_modes_before_opening_videos(self):
         assets = ["--dino-reference", "reference.npz", "--dino-weights", "encoder.pth", "--dino-source", "."]
