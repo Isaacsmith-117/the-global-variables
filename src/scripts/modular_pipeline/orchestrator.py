@@ -15,10 +15,7 @@ from .video_parser.video_parser import VideoParser, match_crossings
 from .ocr.passage import PassageFrames, TrackingCapture
 from .ocr.ocr import BottleOCR, plausible_value
 from .classifier.classifier import DinoBottleClassifier
-from .pipeline_config import (
-    DEFAULT_VIDEOS, DEVICE_CHOICES,
-    PROJECT_ROOT, RUNS_DIR, VIDEO_CAMERAS,
-)
+from .pipeline_config import DEVICE_CHOICES, PROJECT_ROOT, RUNS_DIR, VIDEO_CAMERAS
 
 import torch
 
