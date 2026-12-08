@@ -4,7 +4,7 @@
 
 GASS inspects PrimaGaz cylinders from three conveyor cameras. YOLO and ByteTrack match views of the same bottle. DINOv2 compares the bottle with visually acceptable examples. A field detector and PP-OCRv6 read the empty weight (tare) and approval year. The station recommends **FILL** when the visual check passes, the tare is readable and the approval is current. Otherwise it recommends **PUSH** for manual review.
 
-## Reproduce the workshop benchmark
+## Setup
 
 From the repository root, create a Python 3.13 environment. The commands below use Bash or Zsh.
 
@@ -14,41 +14,58 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-**Inputs and models.** Obtain the team's authorized `13_44` videos, reference workbook and saved tracks. Put them at the paths below. Keep the bottle detector, DINOv2 source and encoder, fitted OK-bottle reference, and selective OCR bundle under `src/models/`. The pipeline guide covers [DINO setup](src/scripts/modular_pipeline/README.md#dino-visual-classifier) and [OCR model preparation](src/scripts/modular_pipeline/README.md#selective-ocr). Keep plant footage, workbooks and derived bottle data local.
+## Run
+
+**For a full inspection on selected videos:** Create a new folder called videos in project root, and put the videos (and the ground truth) in a new folder in there (for the example it will be called example_folder).
+
+Run the following, making sure to introduce your data (video folder name, output folder name, video names and ground truth file name):
 
 ```sh
-video=data/primagaz_vids/13_44
-out=src/runs/ws8-13_44
+video=videos/example_folder
+out=src/runs/example_run
 python -m src.scripts.modular_pipeline.orchestrator \
-  --videos "$video/13_44_back_left_cropped.mp4" "$video/13_44_back_right_cropped.mp4" "$video/13_44_front_cropped.mp4" \
-  --weights src/models/detector_weights.pt --camera-offsets 0 -12 -29 \
-  --tracks-dir data/derived/video-crops-v2-20261110/recordings/13_44/tracks \
+  --videos "$video/your_back_left_video.mp4" "$video/your_back_right_video.mp4" "$video/your_front_video.mp4" \
+  --weights src/models/detector_weights.pt \
   --dino-source src/models/dinov2 --dino-weights src/models/dinov2_vits14_pretrain.pth \
   --dino-reference src/models/dino-reference.npz --ocr src/models/fast-ocr \
-  --inspection-year 2025 --device cpu --no-display --output "$out"
+  --inspection-year 2026 --device cpu --output "$out"
 
 python -m src.scripts.modular_pipeline.gt_evaluator \
-  --bottles "$out/bottles.csv" --ground-truth "$video/13_44_ground_truth_ai_app.xlsx" --output "$out/results.xlsx"
+  --bottles "$out/bottles.csv" --ground-truth "$video/your_ground_truth.xlsx" --output "$out/results.xlsx"
 ```
 
-The selective reader requires the [two additional OCR models](src/scripts/modular_pipeline/README.md#ocr-model-bundle). On the 153 matched rehearsal passages, it read 115/129 known tares and 100/122 known approval years correctly. The submitted setup read 103/129 and 86/122.
+**Notes:**
+1. The run writes an annotated video, per-bottle CSV, detailed JSON and scored workbook in `$out`.
 
-The run writes an annotated video, per-bottle CSV, detailed JSON and scored workbook in `$out`. The offsets and inspection year belong to this recording. To generate fresh tracks, omit `--tracks-dir` and use a new output directory.
+2. Change the output folder for every run.
 
-## Expected results on the rehearsal
+3. If camera crossing counts differ, automatic synchronization stops with an error. Supply verified frame offsets with `--camera-offsets 0 BACK_RIGHT FRONT`; these are frame delays relative to `back_left`, which must be `0`.
 
-Of 156 bottles presented, 153 had a complete camera match. The station recommended **83 FILL** and **70 PUSH**.
+DINO uses a local source checkout. The encoder checkpoint is SHA-256 checked, but the source code is not pinned or hash-verified; use a trusted checkout. See the [DINO security and setup details](src/scripts/modular_pipeline/README.md#dino-visual-classifier).
 
-| Workshop metric | Result | Reference |
-|---|---:|---|
-| Observed dangerous fills | 0 of 156 presented | 82 of 83 FILLs had a definite lecturer tare for the +500 g check |
-| PUSH F3 | 0.376 | 5 of 7 operator rejections caught, 65 extra PUSHes |
-| Tare RMSE | 9.81 g | 104 pairs against lecturer tare, truncated to 0.1 kg on both sides. Full precision gives 16.17 g |
+## Modular pipeline information
 
-Missing tare or approval-year readings alone caused 54 of the 65 extra PUSHes. These are development results on `13_44`. Recording `13_32` is reserved for the final test.
+For more information on how the program (modular_pipeline) works and how it is structured see: [Modular pipeline README](src/scripts/modular_pipeline/README.md).
 
-## Development
+## All arguments
 
-[Pipeline and scoring](src/scripts/modular_pipeline/README.md) · [Training and evaluation scripts](src/scripts/) · [Detector weights](src/models/) · [Team workflow](AGENTS.md)
+`orchestrator.py` accepts the following options. Paths are relative to the repository root in the example command.
 
-Run `python -m unittest discover -s tests -v`. Develop on an issue branch and merge through a teammate-reviewed pull request.
+| Argument | What it does |
+|---|---|
+| `-h, --help` | Show the available arguments and exit. |
+| `--weights PATH` | YOLO detector weights used to detect and track bottles. Defaults to `src/models/detector_weights.pt`. |
+| `--videos BACK_LEFT BACK_RIGHT FRONT` | The three camera videos, in this order. Defaults to the configured sample videos. |
+| `--output DIR` | Directory for tracks and generated results. Defaults to `src/runs/modular_pipeline`; use a new directory for each run. |
+| `--dino-reference PATH` | Frozen three-camera DINO reference bundle used for visual classification. Must be supplied together with `--dino-weights` and `--dino-source`. |
+| `--dino-weights PATH` | Local DINOv2 ViT-S/14 encoder weights. Must be supplied together with `--dino-reference` and `--dino-source`. |
+| `--dino-source DIR` | Local DINOv2 source directory. Must be supplied together with `--dino-reference` and `--dino-weights`. |
+| `--camera-offsets BACK_LEFT BACK_RIGHT FRONT` | Calibrated camera crossing offsets in frames relative to `back_left`; the first value must be `0`. If omitted, offsets are estimated from ordered crossings when all cameras have matching crossing counts. Supply verified offsets when automatic synchronization fails. |
+| `--inspection-year YEAR` | Recording year used for bottle approval checks. DINO needs this value to authorize **FILL**; it must be a four-digit year. |
+| `--ocr MODEL_DIR` | Enables selective tare and approval-year reading using the prepared PP-OCRv6 model directory. |
+| `--tracks-dir DIR` | Read existing per-video tracking CSVs from this directory instead of the output directory. The CSVs must already exist; this option cannot be combined with `--retrack`. |
+| `--device DEVICE` | Compute device: `auto`, `cpu`, `mps`, or `cuda:0`. `auto` selects an available accelerator, or CPU if none is available. Defaults to `auto`. |
+| `--start-seconds SECONDS` | Start processing at this many seconds into the synchronized recordings. Defaults to `0`. |
+| `--seconds SECONDS` | Limit processing to this many seconds from the selected start. By default, processing continues to the end of the synchronized recordings. |
+| `--retrack` | Re-run detection and tracking instead of reusing saved tracking CSVs. |
+| `--no-display` | Do not open the live annotated-video preview window. |

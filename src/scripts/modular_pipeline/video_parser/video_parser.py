@@ -12,7 +12,7 @@ from ultralytics import YOLO
 import torch
 
 from ..pipeline_config import (
-    GREY, IMAGE_SIZE, LINE_FRAC, MAX_CROSSING_SPREAD_FRAMES,
+    COLORS, GREY, IMAGE_SIZE, LINE_FRAC, MAX_CROSSING_SPREAD_FRAMES,
     MIN_MOVE_FRAC, MIN_TRACK_FRAMES, TILE_WIDTH, TRACK_CONFIDENCE, TRACKER, VIDEO_CAMERAS,
 )
 
@@ -135,17 +135,26 @@ def synchronize_crossings(events, camera_offsets=None):
     return offsets, passages
 
 
-def station_color(prediction):
-    action = prediction.get("station_action") if prediction is not None else None
-    return {"FILL": (60, 220, 70), "PUSH": (70, 70, 255)}.get(action, GREY)
+def draw_tag(frame, lines, x, y, color):
+    lines = [part for line in lines for part in textwrap.wrap(line, width=48)]
+    widths = [cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1)[0][0] for line in lines]
+    width, height = max(widths) + 10, 22 * len(lines) + 6
+    x = max(0, min(x, frame.shape[1] - width))
+    y = max(0, min(y - height, frame.shape[0] - height))
+    cv2.rectangle(frame, (x, y), (x + width, y + height), (12, 12, 12), -1)
+    for index, line in enumerate(lines):
+        cv2.putText(frame, line, (x + 5, y + 19 + index * 22),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
 
 
 def decision_card_content(prediction):
     """Return card labels and BGR colors from the final station evidence."""
     green = (60, 220, 70)
     red = (70, 70, 255)
+    orange = (0, 165, 255)
     decision = prediction.get("station_action") or prediction.get("final_status", "INCOMPLETE")
-    decision_color = station_color(prediction)
+    decision = {"OK": "FILL", "NOK": "PUSH", "NOT_CHECKED": "INCOMPLETE"}.get(decision, decision)
+    decision_color = {"FILL": green, "PUSH": red, "INCOMPLETE": orange}.get(decision, orange)
 
     visual = prediction.get("visual_status", prediction.get("status"))
     visual = visual if visual in ("OK", "NOK") else "?"
@@ -206,48 +215,38 @@ def bottle_table_row(prediction):
     return short_status, visual_status, tare, year
 
 
-def schedule_decision_cards(predictions, fps, start, end):
-    """Keep a decision visible until the next completed decision."""
+def schedule_decision_cards(predictions, fps, start, end, duration_seconds=1.5):
+    """Schedule each decision after its evidence frame; later cards can replace earlier ones."""
+    duration = max(1, round(fps * duration_seconds))
     cards = []
     ordered = sorted(predictions.values(), key=lambda p: p.get("ready_frame", start))
     for prediction in ordered:
-        card_start = prediction.get("ready_frame", start)
-        if card_start < start:
-            continue
+        card_start = max(start, prediction.get("ready_frame", start))
         if card_start >= end:
             continue
-        cards.append((card_start, end, prediction))
+        card_end = min(end, card_start + duration)
+        cards.append((card_start, card_end, prediction))
     return cards
 
 
-def draw_decision_card(panel, prediction, top):
-    """Draw the latest decision above the bottle table, returning the card bottom."""
-    if panel.shape[0] - top < 52:
-        return top
-    messages = [part for message in prediction.get("decision_messages", [])
-                for part in textwrap.wrap(message, width=58)]
-    max_messages = max(0, (panel.shape[0] - top - 142) // 18)
-    if len(messages) > max_messages:
-        messages = messages[:max_messages]
-        if messages:
-            messages[-1] = messages[-1][:55].rstrip() + "..."
-    bottom = top + 52 + 18 * len(messages)
-    cv2.rectangle(panel, (10, top), (panel.shape[1] - 10, bottom), (16, 16, 16), -1)
-    cv2.rectangle(panel, (10, top), (panel.shape[1] - 10, bottom), (75, 75, 75), 1)
+def draw_decision_card(frame, prediction):
+    """Draw the opaque centered station decision card over the rendered video."""
+    width, height = 300, 210
+    x = (frame.shape[1] - width) // 2
+    y = (frame.shape[0] - height) // 2
+    cv2.rectangle(frame, (x, y), (x + width, y + height), (16, 16, 16), -1)
+    cv2.rectangle(frame, (x, y), (x + width, y + height), (75, 75, 75), 1)
 
     content = decision_card_content(prediction)
     title, title_color = content[0]
-    title = f"Latest bottle {prediction.get('bottle_id', '-')} | {title}"
     font = cv2.FONT_HERSHEY_SIMPLEX
-    cv2.putText(panel, title, (20, top + 20), font, 0.55, title_color, 1, cv2.LINE_AA)
-    for x, (text, color) in zip((20, 185, 360), content[1:]):
-        cv2.putText(panel, text, (x, top + 43), font, 0.48, color, 1, cv2.LINE_AA)
-    for index, message in enumerate(messages):
-        while cv2.getTextSize(message, font, 0.45, 1)[0][0] > panel.shape[1] - 40:
-            message = message[:-4].rstrip() + "..."
-        cv2.putText(panel, message, (20, top + 62 + index * 18),
-                    font, 0.45, (235, 235, 235), 1, cv2.LINE_AA)
-    return bottom
+    (text_width, _), _ = cv2.getTextSize(title, font, 0.9, 2)
+    cv2.putText(frame, title, (x + (width - text_width) // 2, y + 48),
+                font, 0.9, title_color, 2, cv2.LINE_AA)
+    for index, (text, color) in enumerate(content[1:]):
+        (text_width, _), _ = cv2.getTextSize(text, font, 0.75, 2)
+        cv2.putText(frame, text, (x + (width - text_width) // 2, y + 98 + index * 38),
+                    font, 0.75, color, 2, cv2.LINE_AA)
 
 
 def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=None):
@@ -290,7 +289,9 @@ def draw_bottle_table(panel, predictions, synchronized_frame, start, table_top=N
             cv2.rectangle(panel, (10, y - 17), (16, y + 5),
                           (0, 220, 255), -1)
 
-        status_color = station_color(prediction)
+        status_color = {"OK": (60, 220, 70), "NOK": (70, 70, 255),
+                        "FILL": (60, 220, 70), "PUSH": (70, 70, 255),
+                        "INCOMPLETE": (0, 200, 255)}.get(final_status, (180, 180, 180))
         cv2.putText(panel, str(prediction.get("bottle_id", "-")), (20, y),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
         cv2.putText(panel, str(final_status), (55, y),
@@ -426,14 +427,19 @@ class VideoParser:
                     passed = source_frame >= crossed_at[camera_index][row.track_id]
                     if passed:
                         seen.add(bottle_id)
+                    color = COLORS[bottle_id % len(COLORS)] if passed else GREY
                     label = f"ID {bottle_id}" if passed else "ID ?"
+                    lines = [f"{label} {row.conf:.2f}"]
                     prediction = predictions.get(bottle_id)
                     ready = prediction is not None and synchronized_frame >= prediction["ready_frame"]
-                    color = station_color(prediction if ready else None)
+                    if dino:
+                        status = prediction["status"] if ready else "Inspecting"
+                        color = {"OK": (60, 220, 70), "NOK": (70, 70, 255),
+                                 "INCOMPLETE": (0, 200, 255)}.get(status, GREY)
+                    lines = [f"ID {bottle_id} {row.conf:.2f}"]
                     x1, y1, x2, y2 = int(row.x1 * sx), int(row.y1 * sy), int(row.x2 * sx), int(row.y2 * sy)
                     cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                    cv2.putText(frame, label, (max(0, x1), max(16, y1 - 5)),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+                    draw_tag(frame, lines, x1, y1, color)
                 cv2.putText(frame, videos[camera_index].stem, (10, frame.shape[0] - 15),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
                 tiles.append(frame)
@@ -472,16 +478,15 @@ class VideoParser:
 
                     }
 
+            table_top = 26 + 21 * len(panel_lines) + 38
+            draw_bottle_table(panel, table_predictions, synchronized_frame, start, table_top)
+
+            grid = np.vstack([np.hstack(tiles[:2]), np.hstack([tiles[2], panel])])
             while next_card < len(decision_cards) and decision_cards[next_card][0] <= synchronized_frame:
                 active_card = decision_cards[next_card]
                 next_card += 1
-            table_top = 26 + 21 * len(panel_lines) + 12
             if active_card is not None and synchronized_frame < active_card[1]:
-                table_top = draw_decision_card(panel, active_card[2], table_top) + 24
-            if table_top + 43 < panel.shape[0]:
-                draw_bottle_table(panel, table_predictions, synchronized_frame, start, table_top)
-
-            grid = np.vstack([np.hstack(tiles[:2]), np.hstack([tiles[2], panel])])
+                draw_decision_card(grid, active_card[2])
             writer.write(grid)
             if (synchronized_frame - start + 1) % 230 == 0:
                 print(f"Rendered {synchronized_frame - start + 1}/{end - start} frames", flush=True)
