@@ -4,7 +4,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from scripts.modular_pipeline.video_parser.video_parser import (
+from src.scripts.modular_pipeline.video_parser.video_parser import (
     decision_card_content,
     draw_bottle_table,
     draw_decision_card,
@@ -71,8 +71,8 @@ class DecisionCardTests(unittest.TestCase):
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
         prediction = {"final_status": "OK", "visual_status": "OK", "tare_status": "missing",
                       "approval_status": "missing"}
-        with patch("scripts.modular_pipeline.video_parser.video_parser.cv2.putText") as put_text, \
-             patch("scripts.modular_pipeline.video_parser.video_parser.cv2.rectangle") as rectangle:
+        with patch("src.scripts.modular_pipeline.video_parser.video_parser.cv2.putText") as put_text, \
+             patch("src.scripts.modular_pipeline.video_parser.video_parser.cv2.rectangle") as rectangle:
             draw_decision_card(frame, prediction)
             draw_bottle_table(np.zeros((500, 640, 3), dtype=np.uint8), {1: {
                 **prediction, "bottle_id": 1, "ready_frame": 1,

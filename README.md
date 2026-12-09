@@ -14,38 +14,39 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-## Run
+## Replay the final `13_32` recording
 
-**For a full inspection on selected videos:** Create a new folder called videos in project root, and put the videos (and the ground truth) in a new folder in there (for the example it will be called example_folder).
+Obtain the authorized course footage, lecturer workbook and saved tracks from the team. Keep these inputs local.
 
-Run the following, making sure to introduce your data (video folder name, output folder name, video names and ground truth file name):
+- Put the team-verified back-left, back-right and front videos and the ground-truth workbook in `data/primagaz_vids/13_32/`. Use the corrected rear-camera names shown in the command.
+- Put the three matching tracking CSVs in `data/tracks/13_32/`. Each CSV must have the same base filename as its video.
+
+The detector, DINOv2 and selective OCR files used below are included under `src/models/`. From the repository root, run the inspection and then score the output.
 
 ```sh
-video=videos/example_folder
-out=src/runs/example_run
+video=data/primagaz_vids/13_32
+tracks=data/tracks/13_32
+out=src/runs/final-test-13_32
 python -m src.scripts.modular_pipeline.orchestrator \
-  --videos "$video/your_back_left_video.mp4" "$video/your_back_right_video.mp4" "$video/your_front_video.mp4" \
-  --weights src/models/detector_weights.pt \
-  --dino-source src/models/dinov2 --dino-weights src/models/dinov2_vits14_pretrain.pth \
-  --dino-reference src/models/dino-reference.npz --ocr src/models/fast-ocr \
-  --inspection-year 2026 --device cpu --output "$out"
+  --videos "$video/13_32_test_back_left_cropped.mp4" "$video/13_32_test_back_right_cropped.mp4" "$video/13_32_test_front_cropped.mp4" \
+  --weights src/models/detector_weights.pt --camera-offsets 0 -36 -53 \
+  --tracks-dir "$tracks" --dino-source src/models/dinov2 \
+  --dino-weights src/models/dinov2_vits14_pretrain.pth --dino-reference src/models/dino-reference.npz \
+  --ocr src/models/fast-ocr --inspection-year 2025 --device cpu --no-display --output "$out"
 
 python -m src.scripts.modular_pipeline.gt_evaluator \
-  --bottles "$out/bottles.csv" --ground-truth "$video/your_ground_truth.xlsx" --output "$out/results.xlsx"
+  --bottles "$out/bottles.csv" --ground-truth "$video/13_32_test_ground_truth_ai_applications.xlsx" --output "$out/results.xlsx"
 ```
 
-**Notes:**
-1. The run writes an annotated video, per-bottle CSV, detailed JSON and scored workbook in `$out`.
+The output directory contains `output.mp4`, `bottles.csv`, `predictions.json` and `results.xlsx`. Use a new output directory for each run.
 
-2. Change the output folder for every run.
+Compare `results.xlsx` with the team's reference workbook before citing benchmark numbers. Different video decoders can change individual reads and station decisions.
 
-3. If camera crossing counts differ, automatic synchronization stops with an error. Supply verified frame offsets with `--camera-offsets 0 BACK_RIGHT FRONT`; these are frame delays relative to `back_left`, which must be `0`.
+For another recording, use its own inspection year and frame offsets. Omit `--tracks-dir` to generate new tracks. If automatic synchronization fails, pass measured offsets in back-left, back-right, front order, with back-left set to `0`.
 
-DINO uses a local source checkout. The encoder checkpoint is SHA-256 checked, but the source code is not pinned or hash-verified; use a trusted checkout. See the [DINO security and setup details](src/scripts/modular_pipeline/README.md#dino-visual-classifier).
+## Tests and pipeline guide
 
-## Modular pipeline information
-
-For more information on how the program (modular_pipeline) works and how it is structured see: [Modular pipeline README](src/scripts/modular_pipeline/README.md).
+Run `python -m unittest discover -s tests -v` from the repository root. See the [modular pipeline guide](src/scripts/modular_pipeline/README.md) for model setup, outputs and scoring, and [the team agreements](AGENTS.md) for the review workflow.
 
 ## All arguments
 

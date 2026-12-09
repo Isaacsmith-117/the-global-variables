@@ -49,9 +49,9 @@ Without `--camera-offsets`, the pipeline infers camera delays from the ordered c
 
 ## Selective OCR
 
-OCR is optional and has one mode: pass `--ocr path/to/fast-ocr` to enable the selective reader. The base model bundle contains the field detector and PP-OCRv6 recognizer. Add the pinned `peer.onnx` and `text-lines.onnx` models shown below; startup verifies their SHA-256 hashes. The reader checks early, crossing and late views, rereads alternative field boxes, then uses a wider text-line search for unresolved markings or another tracked camera angle when a plausible reading needs independent support. Conflicting tare values are withheld. Tare values must be 5–25 kg and approval dates must fall in 2000–2040. Without `--ocr`, no OCR inference runs; with DINO enabled, visual OK alone does not authorize FILL.
+Pass `--ocr src/models/fast-ocr` to enable the selective reader. The included bundle contains the field detector, the PP-OCRv6 recognizer and the `peer.onnx` and `text-lines.onnx` retry models. Startup verifies the retry model hashes. The reader checks early, crossing and late views, rereads alternative field boxes, then uses a wider text-line search for unresolved markings or another tracked camera angle when a plausible reading needs independent support. Conflicting tare values are withheld. Tare values must be 5–25 kg and approval dates must fall in 2000–2040. Without `--ocr`, no OCR inference runs; with DINO enabled, visual OK alone does not authorize FILL.
 
-The reader may inspect up to one additional second of tracked footage for angle confirmation. `predictions.json` records its field evidence, fallback route, inspected frames and last OCR frame. The decision card appears at the top center once that last frame is reached and stays for 1.5 seconds; a newer card replaces it if their display periods overlap. `crossing_in_clip` is false when the crossing or final OCR exposure falls outside the written clip. `inspection_seconds` measures crop retrieval, classification, OCR and the final decision; it is not a timeout. Install the project and OCR dependencies from `requirements.txt` and `requirements-ocr-fast.txt`.
+The reader may inspect up to one additional second of tracked footage for angle confirmation. `predictions.json` records its field evidence, fallback route, inspected frames and last OCR frame. The decision card appears at the top center once that last frame is reached and stays for 1.5 seconds; a newer card replaces it if their display periods overlap. `crossing_in_clip` is false when the crossing or final OCR exposure falls outside the written clip. `inspection_seconds` measures crop retrieval, classification, OCR and the final decision; it is not a timeout. Install the project and OCR dependencies from `requirements.txt`.
 
 ## DINO visual classifier
 
@@ -83,29 +83,29 @@ Per-bottle `inspection_seconds` starts after matching, just before the runner se
 
 ## OCR model bundle
 
-The same optional OCR flag works with DINO or without a visual classifier. For DINO station decisions, also pass `--inspection-year YYYY`. Users can prepare the bundle once, then pass its directory to `--ocr`.
+The same optional OCR flag works with DINO or without a visual classifier. For DINO station decisions, also pass `--inspection-year YYYY`. Use the included bundle for the [final-test replay](../../../README.md#replay-the-final-13_32-recording).
 
 ```sh
 python -m pip install -r requirements.txt
 python -m src.scripts.modular_pipeline.orchestrator --videos back_left.mp4 back_right.mp4 front.mp4 --ocr src/models/fast-ocr --output src/runs/ocr --no-display
 ```
 
-To build the folder once, use the team's November 19 YOLOv8n **OCR field detector** (`yolov8n-ocr-20261119-141939/weights/best.pt`) and the original small recognizer. The builder checks both input hashes. The resulting folder can be copied to the machine running the inspection. [Download the pinned PP-OCRv6 recognizer](https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx)
+To rebuild the bundle in a separate directory, use the team's November 19 YOLOv8n **OCR field detector** (`yolov8n-ocr-20261119-141939/weights/best.pt`) and the original small recognizer. The builder checks both input hashes. [Download the pinned PP-OCRv6 recognizer](https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx)
 
 ```sh
-python -m src.scripts.helpers.prepare_fast_ocr_models --field-weights path/to/ocr-field/weights/best.pt --recognizer path/to/PP-OCRv6_rec_small.onnx --output src/models/fast-ocr
+python -m src.scripts.helpers.prepare_fast_ocr_models --field-weights path/to/ocr-field/weights/best.pt --recognizer path/to/PP-OCRv6_rec_small.onnx --output data/models/fast-ocr-rebuilt
 ```
 
 Download the two pinned retry models into that bundle:
 
 ```powershell
-$bundle = "src/models/fast-ocr"
+$bundle = "data/models/fast-ocr-rebuilt"
 $upstream = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx"
 curl.exe -fL "$upstream/PP-OCRv5/rec/en_PP-OCRv5_rec_mobile.onnx" -o "$bundle/peer.onnx"
 curl.exe -fL "$upstream/PP-OCRv6/det/PP-OCRv6_det_tiny.onnx" -o "$bundle/text-lines.onnx"
 ```
 
-ONNX Runtime selects Core ML on supported Macs and CPU elsewhere. Models warm up before inspection begins. Keep model assets and recorded footage outside Git.
+ONNX Runtime selects Core ML on supported Macs and CPU elsewhere. Models warm up before inspection begins. Keep rebuilt models and recordings local.
 
 ## Final decision
 
@@ -131,10 +131,10 @@ The output panel also contains a growing `BOTTLE INSPECTIONS (newest first)` tab
 
 ## Ground-truth evaluation
 
-Use `gt_evaluate.py` to copy the ground truth into `results.xlsx` and place the best matching bottle data beside each row:
+Use the ground-truth evaluator to copy the ground truth into `results.xlsx` and place the best matching bottle data beside each row.
 
 ```powershell
-python src/scripts/modular_pipeline/gt_evaluator.py --bottles src/runs/modular_pipeline/bottles.csv --ground-truth ground_truth.xlsx --output src/runs/modular_pipeline/results.xlsx
+python -m src.scripts.modular_pipeline.gt_evaluator --bottles src/runs/modular_pipeline/bottles.csv --ground-truth ground_truth.xlsx --output src/runs/modular_pipeline/results.xlsx
 ```
 
 The exporter matches unique sequences across the workbook first, then unique bottle IDs. A timestamp can link the remaining rows when each row has only one compatible counterpart within `--time-tolerance` seconds (default 3). FPS comes from the sibling `predictions.json` or `--fps`. Unmatched predictions appear below the reference rows. Prediction columns have the suffix `_prediction` and green backgrounds. A full row is highlighted red when a matched, in-clip bottle was marked NOK by the operator (pushed) but the station action was FILL.
