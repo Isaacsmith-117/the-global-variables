@@ -2,7 +2,24 @@
 
 **The Global Variables** · Isaac Smith, Sebastian Albu, Cosmin Brinda, Emilija Rimselite and Wood de Bock
 
-GASS inspects PrimaGaz cylinders from three conveyor cameras. YOLO and ByteTrack match views of the same bottle. DINOv2 compares the bottle with visually acceptable examples. A field detector and PP-OCRv6 read the empty weight (tare) and approval year. The station recommends **FILL** when the visual check passes, the tare is readable and the approval is current. Otherwise it recommends **PUSH** for manual review.
+GASS inspects PrimaGaz cylinders from three conveyor cameras. YOLO and [ByteTrack](https://github.com/FoundationVision/ByteTrack) match views of the same bottle. DINOv2 compares the bottle with visually acceptable examples. A field detector and PP-OCRv6 read the empty weight (tare) and approval year. The station recommends **FILL** when the visual check passes, the tare is readable and the approval is current. Otherwise it recommends **PUSH** for manual review.
+
+## Dataset citation
+
+We trained the YOLO bottle detector on the public [CylinDeRS object detection dataset](https://universe.roboflow.com/klearchos-stavrothanasopoulos-konstantinos-gkountakos-6jwgj/cylinders-iaq6n) by Klearchos Stavrothanasopoulos and Konstantinos Gkountakos (Roboflow Universe, 2024, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
+
+## Models in the final pipeline
+
+| Role | Model | Repository files |
+| --- | --- | --- |
+| Bottle detection | [Ultralytics YOLOv8n](https://docs.ultralytics.com/models/yolov8/) fine-tuned on CylinDeRS | [Bottle detector weights](src/models/detector_weights.pt) |
+| Visual classification | [Meta DINOv2 ViT-S/14](https://github.com/facebookresearch/dinov2/blob/7764ea0f912e53c92e82eb78a2a1631e92725fc8/MODEL_CARD.md) with the team's fitted reference bank | [Encoder weights](src/models/dinov2_vits14_pretrain.pth), [reference bank](src/models/dino-reference.npz) |
+| OCR field detection | [Ultralytics YOLOv8n](https://docs.ultralytics.com/models/yolov8/) fine-tuned to locate tare and approval-year fields | [Field detector](src/models/fast-ocr/fields.onnx) |
+| Primary OCR | [PaddleOCR PP-OCRv6 small recognizer](https://www.paddleocr.ai/latest/en/version3.x/module_usage/text_recognition.html) | [Primary reader](src/models/fast-ocr/reader.onnx) |
+| OCR cross-check | [PaddleOCR PP-OCRv5 mobile English recognizer](https://www.paddleocr.ai/main/en/version3.x/algorithm/PP-OCRv5/PP-OCRv5_multi_languages.html) | [Peer reader](src/models/fast-ocr/peer.onnx) |
+| OCR fallback | [PaddleOCR PP-OCRv6 tiny text detector](https://www.paddleocr.ai/latest/en/version3.x/module_usage/text_detection.html) locates text lines for the primary reader | [Text-line detector](src/models/fast-ocr/text-lines.onnx) |
+
+The PaddleOCR models use ONNX exports from [RapidAI RapidOCR v3.10.0](https://github.com/RapidAI/RapidOCR/releases/tag/v3.10.0). The [OCR bundle](src/models/fast-ocr) also includes fixed-width versions of the primary reader for Core ML.
 
 ## Setup
 
